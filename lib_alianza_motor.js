@@ -273,7 +273,24 @@ function previaImportacion(filas, { allianceId = "publinexthn", existentes = new
   return { personas: [...personas.values()], servicios, avisos, omitidas, errores, listo: errores === 0 && servicios.length > 0, loteId: servicios.length ? claveLote("importar", servicios.map((s) => s.clave), allianceId) : "" };
 }
 
+// ---------------------------------------------------------------------------------------------- sorteos de la alianza (R221)
+/** Boletos de un sorteo calculados desde los cobros CONFIRMADOS (no se guardan aparte): mismo resultado en la Web, la ficha y el bot. */
+function reglasSorteo(r = {}) { return ({ compra: r.compra !== false, renovacion: r.renovacion !== false, combo: r.combo !== false,
+    boletosPorCobro: Math.min(5, Math.max(1, Math.trunc(Number(r.boletosPorCobro) || 1))), maxPorCliente: Math.min(50, Math.max(1, Math.trunc(Number(r.maxPorCliente) || 10))), montoMinimoCentavos: Math.max(0, Math.trunc(Number(r.montoMinimoCentavos) || 0)) }); }
+function boletosSorteo(s, cobros) {
+    const R = reglasSorteo(s.reglas); const porCli = new Map(); const out = [];
+    const xs = cobros.filter((x) => !x.anulado && x.cobroConfirmado && x.fechaCobro && x.fechaCobro >= s.fechaInicio && x.fechaCobro <= s.fechaFin && x.ingresoCentavos >= R.montoMinimoCentavos
+      && (x.comboId ? R.combo : x.tipo === 'renovacion' ? R.renovacion : R.compra)).sort((a, c) => (a.fechaCobro + a.id).localeCompare(c.fechaCobro + c.id));
+    for (const x of xs) for (let k = 1; k <= R.boletosPorCobro; k++) {
+      const n = porCli.get(x.clienteId) || 0; if (n >= R.maxPorCliente) break;
+      porCli.set(x.clienteId, n + 1);
+      out.push({ codigo: `${String(s.codigo || 'S')}-${x.id.slice(-6).toUpperCase()}-${k}`, clienteId: x.clienteId, clienteCodigo: x.clienteCodigo, clienteNombre: x.clienteNombre, cobroId: x.id, fecha: x.fechaCobro, origen: `${x.plataforma} · ${x.tipo === 'renovacion' ? 'renovación' : x.comboId ? 'combo' : 'compra'}` });
+    }
+    return out;
+  }
+
 module.exports = {
+  reglasSorteo, boletosSorteo,
   PORCENTAJE_DIANA_BP, aCentavos, aLempiras, repartir, hoyHN, periodoCorte, periodoPorId, ultimoDiaMes,
   calcularRenovacion, distribuirCostoCuenta, amortizarCosto, calcularCorte,
   ESTADOS, transicion, instantanea, verificarInstantanea, ajusteCompensatorio,

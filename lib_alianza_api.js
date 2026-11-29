@@ -1,4 +1,4 @@
-// lib_alianza_api.js · COPIA FIEL de Sublichat HQ api/alianza.js (R220). Misma lógica en Web, APK y bot: no editar aquí sin copiar allá.
+// lib_alianza_api.js · COPIA FIEL de Sublichat HQ api/alianza.js (R221). Misma lógica en Web, APK y bot: no editar aquí sin copiar allá.
 // api/alianza.js · R213 — ETAPA B (Publinexthn): ÚNICA puerta de datos de una alianza. POST { accion, ... }.
 // --------------------------------------------------------------------------------------------------------------
 // · Diana (rol alianza_publinexthn) entra con el token «alz1.…» de api/_alianza-sesion.js. Ve y escribe SOLO lo de
@@ -22,7 +22,7 @@ function getApp() {
   return admin.initializeApp({ credential: admin.credential.cert({ projectId, clientEmail, privateKey }) });
 }
 
-const C = { CLI: 'alianza_clientes', OPS: 'alianza_operaciones', AUD: 'alianza_auditoria', ALZ: 'alianzas', SES: ALZ.COL, COB: 'alianza_cobros', COR: 'alianza_cortes', PED: 'alianza_pedidos', COM: 'alianza_combos', CAR: 'alianza_cargos', AVI: 'alianza_avisos', TG: 'alianza_telegram', TGT: 'alianza_tg_tokens' };
+const C = { CLI: 'alianza_clientes', OPS: 'alianza_operaciones', AUD: 'alianza_auditoria', ALZ: 'alianzas', SES: ALZ.COL, COB: 'alianza_cobros', COR: 'alianza_cortes', PED: 'alianza_pedidos', COM: 'alianza_combos', CAR: 'alianza_cargos', SOR: 'alianza_sorteos', LOT: 'alianza_lotes', AVI: 'alianza_avisos', TG: 'alianza_telegram', TGT: 'alianza_tg_tokens' };
 const txt = (v, n = 200) => String(v == null ? '' : v).replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, n);
 const idSeguro = (v) => /^[A-Za-z0-9_-]{1,80}$/.test(String(v || '')) ? String(v) : '';
 // Teléfono con código de país (Honduras y otros). Solo dígitos y un «+» inicial; vacío si no parece teléfono.
@@ -519,10 +519,14 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
       q.cobros++; q.ingreso += x.ingresoCentavos; if (p) { q.costo += p.c; q.utilidad += p.u; q.diana += p.d; q.sublicuentas += p.s; } else q.sinCosto++; porPlat.set(k, q);
     }
     const vigente = new Set(todos.filter((x) => x.vence && x.vence >= hoy).map((x) => x.clienteId));
+    // R221 · servicios de la ficha (entregados o importados del Excel) también cuentan para vencimientos
+    const aYmd = (f) => { const m = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(String(f || '')); return m ? `${m[3]}-${m[2]}-${m[1]}` : ''; };
+    const deFicha = cli.flatMap((c) => (c.estado === 'inactivo' ? [] : (c.servicios || []).map((sv) => ({ id: sv.compraId || '', clienteId: c.id, clienteCodigo: c.codigo, clienteNombre: c.nombre, plataforma: sv.plataformaNombre || sv.plataforma, vence: aYmd(sv.fechaRenovacion), ingresoCentavos: sv.precioReferenciaCentavos || 0 })))).filter((x) => x.vence);
+    for (const x of deFicha) if (x.vence >= hoy) vigente.add(x.clienteId);
     const limite = sumarDias(hoy, 7);
     // Último servicio por cliente+plataforma: vence pronto, o venció y no se renovó (en riesgo).
     const ultimo = new Map();
-    for (const x of todos) { if (!x.vence) continue; const k = `${x.clienteId}|${claveP(x.plataforma)}`; const u = ultimo.get(k); if (!u || x.vence > u.vence) ultimo.set(k, x); }
+    for (const x of [...todos.filter((y) => !y.anulado), ...deFicha]) { if (!x.vence) continue; const k = `${x.clienteId}|${claveP(x.plataforma)}`; const u = ultimo.get(k); if (!u || x.vence > u.vence) ultimo.set(k, x); }
     const venc = [...ultimo.values()].map((x) => ({ cobroId: x.id, clienteId: x.clienteId, codigo: x.clienteCodigo, nombre: x.clienteNombre, plataforma: x.plataforma, vence: x.vence, precio: L(x.ingresoCentavos) }));
     const ranking = [...porCli.values()].map((c) => ({ ...c, ingreso: L(c.ingreso), ganancia: L(c.ganancia), _i: c.ingreso, _g: c.ganancia }));
     const top = (k) => ranking.slice().sort((a, b2) => (b2[k] - a[k]) || String(a.codigo).localeCompare(String(b2.codigo))).slice(0, 10).map(({ _i, _g, ...r }) => r);
@@ -783,6 +787,197 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
       auditar(tx, db, actor, { allianceId: doc.data.allianceId, accion: 'revocar_ficha', objetivo: `${C.CLI}/${doc.id}` }, ahora);
     });
     return ok({ token: nuevo });
+  }
+
+
+  // ================================================================ R221 · ETAPA H — sorteos de Publinexthn (solo sus clientes)
+  // Boletos calculados desde los cobros CONFIRMADOS de la alianza (no se guardan aparte): un cobro = N boletos, sin duplicar.
+  // Antes de publicar un sorteo ligado a compras, Sublicuentas revisa y aprueba las condiciones. El sorteo usa azar
+  // criptográfico y deja huella (lista de boletos + número elegido) para auditarlo; no se repite.
+  const reglasSorteo = M.reglasSorteo, boletosDe = M.boletosSorteo; // R221 · misma regla en la ficha pública (api/sorteos.js)
+  const vistaSorteo = (id, s, bol, completo) => ({ id, codigo: s.codigo, titulo: s.titulo, descripcion: s.descripcion || '', condiciones: s.condiciones || '', premio: s.premio || {}, fechaInicio: s.fechaInicio, fechaFin: s.fechaFin,
+    reglas: { ...reglasSorteo(s.reglas), montoMinimo: L(reglasSorteo(s.reglas).montoMinimoCentavos) }, estado: s.estado, aprobacion: s.aprobacion || null, totalBoletos: bol.length, participantes: new Set(bol.map((x) => x.clienteId)).size,
+    ganador: s.ganador ? (completo ? s.ganador : { nombre: String(s.ganador.clienteNombre || '').split(' ')[0], codigo: s.ganador.codigo }) : null, auditoria: completo && s.auditoria ? s.auditoria : null, anulado: s.anulado || null });
+
+  if (accion === 'guardar_sorteo') { // Diana arma su sorteo (queda en borrador hasta que Sublicuentas apruebe las condiciones)
+    const bloqueo = soloAlianza(); if (bloqueo) return bloqueo;
+    const titulo = txt(b.titulo, 100); if (!titulo) return no(400, 'Escriba el título.');
+    const condiciones = txt(b.condiciones, 2000); if (condiciones.length < 30) return no(400, 'Escriba las condiciones completas (quién participa, cómo se gana boletos, fechas, premio y cómo se entrega).');
+    const premio = { nombre: txt((b.premio || {}).nombre, 100), descripcion: txt((b.premio || {}).descripcion, 300) }; if (!premio.nombre) return no(400, 'Escriba el premio.');
+    const fi = txt(b.fechaInicio, 10), ff = txt(b.fechaFin, 10);
+    try { M.periodoCorte(fi); M.periodoCorte(ff); } catch (_) { return no(400, 'Fechas no válidas.'); }
+    if (ff < fi) return no(400, 'La fecha final es anterior a la inicial.');
+    let minimo = 0; try { minimo = b.montoMinimo ? centavos(b.montoMinimo, 'Monto mínimo') : 0; } catch (e) { return no(400, e.publico); }
+    const datos = { allianceId: actor.allianceId, titulo, descripcion: txt(b.descripcion, 600), condiciones, premio, fechaInicio: fi, fechaFin: ff, reglas: reglasSorteo({ ...(b.reglas || {}), montoMinimoCentavos: minimo }), actualizadoAt: ahora };
+    let ref, antes = null;
+    if (b.id) {
+      const doc = await leerPropio(db, C.SOR, b.id, actor); if (!doc) return no(404, 'No existe.');
+      if (!['borrador', 'rechazado'].includes(doc.data.estado)) return no(409, 'Un sorteo aprobado o publicado no se cambia: anúlelo y cree otro.');
+      ref = doc.ref; antes = doc.data;
+    } else ref = db.collection(C.SOR).doc();
+    const alzRef = db.collection(C.ALZ).doc(actor.allianceId);
+    const r = await db.runTransaction(async (tx) => {
+      let codigo = antes && antes.codigo;
+      if (!codigo) { const a = await tx.get(alzRef); const n = Number(((a.exists && a.data()) || {}).contadorSorteos || 0) + 1; codigo = `S${n}`; tx.set(alzRef, { contadorSorteos: n }, { merge: true }); }
+      const d = { ...datos, codigo, estado: 'borrador', aprobacion: null, ...(antes ? {} : { creadoAt: ahora }) };
+      tx.set(ref, d, { merge: true });
+      auditar(tx, db, actor, { accion: 'guardar_sorteo', objetivo: `${C.SOR}/${ref.id}`, antes: antes ? { titulo: antes.titulo, estado: antes.estado } : null, despues: { titulo, estado: 'borrador' } }, ahora);
+      avisar(tx, db, { para: 'sublicuentas', allianceId: actor.allianceId, tipo: 'sorteo_revision', ref: ref.id, texto: `🎟️ Publinexthn pide revisar el sorteo «${titulo}» (${dmy(fi)} – ${dmy(ff)})\nPremio: ${premio.nombre}\nRevíselo en Finanzas › Alianzas › Sorteos antes de publicarlo.` }, ahora);
+      return { id: ref.id, codigo };
+    });
+    return ok(r);
+  }
+
+  if (accion === 'revisar_sorteo') { // Sublicuentas aprueba o rechaza las condiciones (revisión legal antes de sorteos ligados a compras)
+    const bloqueo = soloSub(); if (bloqueo) return bloqueo;
+    const doc = await leerPropio(db, C.SOR, b.id, actor); if (!doc) return no(404, 'No existe.');
+    if (doc.data.estado !== 'borrador') return no(409, 'Ese sorteo no está esperando revisión.');
+    const aprobar = b.aprobar === true, nota = txt(b.nota, 300); if (!aprobar && !nota) return no(400, 'Explique qué hay que corregir.');
+    const estado = aprobar ? 'aprobado' : 'rechazado';
+    await db.runTransaction(async (tx) => {
+      tx.set(doc.ref, { estado, aprobacion: { aprobado: aprobar, nota, por: actor.usuario, at: ahora } }, { merge: true });
+      auditar(tx, db, actor, { allianceId: doc.data.allianceId, accion: 'revisar_sorteo', objetivo: `${C.SOR}/${doc.id}`, antes: { estado: 'borrador' }, despues: { estado }, motivo: nota }, ahora);
+      avisar(tx, db, { para: 'alianza', allianceId: doc.data.allianceId, tipo: 'sorteo_revision', ref: doc.id, texto: aprobar ? `✅ Sublicuentas aprobó su sorteo «${doc.data.titulo}». Ya puede publicarlo.` : `✏️ Su sorteo «${doc.data.titulo}» necesita cambios:\n${nota}` }, ahora);
+    });
+    return ok({ estado });
+  }
+
+  if (accion === 'publicar_sorteo') { // Diana: solo si Sublicuentas aprobó; desde aquí sus clientes lo ven en su ficha
+    const bloqueo = soloAlianza(); if (bloqueo) return bloqueo;
+    const doc = await leerPropio(db, C.SOR, b.id, actor); if (!doc) return no(404, 'No existe.');
+    if (doc.data.estado !== 'aprobado') return no(409, 'Primero Sublicuentas debe aprobar las condiciones.');
+    await db.runTransaction(async (tx) => { tx.set(doc.ref, { estado: 'activo', publicadoAt: ahora }, { merge: true }); auditar(tx, db, actor, { accion: 'publicar_sorteo', objetivo: `${C.SOR}/${doc.id}` }, ahora); });
+    return ok({ estado: 'activo' });
+  }
+
+  if (accion === 'listar_sorteos') {
+    const allianceId = alianzaDe(); if (!ALZ.MARCAS[allianceId]) return no(400, 'Falta alianza.');
+    const cobros = await leerCobros(allianceId);
+    const xs = (await db.collection(C.SOR).where('allianceId', '==', allianceId).get()).docs.map((d) => ({ id: d.id, ...(d.data() || {}) })).filter((s) => s.allianceId === allianceId)
+      .map((s) => ({ ...vistaSorteo(s.id, s, boletosDe(s, cobros), true), boletos: b.id === s.id ? boletosDe(s, cobros) : undefined }))
+      .sort((a, c) => String(c.fechaInicio).localeCompare(String(a.fechaInicio)));
+    return ok({ sorteos: xs });
+  }
+
+  if (accion === 'realizar_sorteo') { // Diana, después de la fecha final; azar criptográfico, una sola vez, con huella
+    const bloqueo = soloAlianza(); if (bloqueo) return bloqueo;
+    const doc = await leerPropio(db, C.SOR, b.id, actor); if (!doc) return no(404, 'No existe.');
+    if (doc.data.estado !== 'activo') return no(409, doc.data.estado === 'sorteado' ? 'Ese sorteo ya se realizó.' : 'El sorteo no está publicado.');
+    if (hoy <= doc.data.fechaFin) return no(409, `Se sortea después del ${dmy(doc.data.fechaFin)}.`);
+    const bol = boletosDe(doc.data, await leerCobros(actor.allianceId));
+    if (!bol.length) return no(409, 'No hay boletos: nadie cumplió las condiciones.');
+    const crypto = require('crypto');
+    const lista = bol.map((x) => x.codigo).sort();
+    const huellaLista = crypto.createHash('sha256').update(lista.join('\n')).digest('hex');
+    const azar = crypto.randomInt(0, lista.length);
+    const elegido = bol.find((x) => x.codigo === lista[azar]);
+    const r = await db.runTransaction(async (tx) => {
+      const s = await tx.get(doc.ref); if (((s.data && s.data()) || {}).estado !== 'activo') return { error: 'Ese sorteo ya se realizó.' };
+      const ganador = { clienteId: elegido.clienteId, clienteCodigo: elegido.clienteCodigo, clienteNombre: elegido.clienteNombre, codigo: elegido.codigo, cobroId: elegido.cobroId };
+      const auditoria = { totalBoletos: lista.length, huellaLista, posicion: azar, metodo: 'crypto.randomInt sobre la lista ordenada', at: ahora, por: actor.usuario };
+      tx.set(doc.ref, { estado: 'sorteado', ganador, auditoria }, { merge: true });
+      auditar(tx, db, actor, { accion: 'realizar_sorteo', objetivo: `${C.SOR}/${doc.id}`, despues: { ganador: elegido.codigo, ...auditoria } }, ahora);
+      avisar(tx, db, { para: 'sublicuentas', allianceId: actor.allianceId, tipo: 'sorteo_ganador', ref: doc.id, texto: `🏆 Publinexthn realizó el sorteo «${doc.data.titulo}»: ganó el boleto ${elegido.codigo} (${elegido.clienteCodigo}).` }, ahora);
+      return { ganador, auditoria };
+    });
+    if (r.error) return no(409, r.error);
+    return ok(r);
+  }
+
+  if (accion === 'anular_sorteo') { // nunca se borra: queda anulado con motivo
+    const doc = await leerPropio(db, C.SOR, b.id, actor); if (!doc) return no(404, 'No existe.');
+    if (esAlianza && doc.data.estado === 'sorteado') return no(409, 'Un sorteo realizado solo lo anula Sublicuentas.');
+    if (doc.data.estado === 'anulado') return ok({ estado: 'anulado' });
+    const motivo = txt(b.motivo, 300); if (!motivo) return no(400, 'Escriba el motivo.');
+    await db.runTransaction(async (tx) => { tx.set(doc.ref, { estado: 'anulado', anulado: { motivo, por: actor.usuario, at: ahora } }, { merge: true }); auditar(tx, db, actor, { allianceId: doc.data.allianceId, accion: 'anular_sorteo', objetivo: `${C.SOR}/${doc.id}`, antes: { estado: doc.data.estado }, motivo }, ahora); });
+    return ok({ estado: 'anulado' });
+  }
+
+  // ================================================================ R221 · ETAPA I — importar el Excel de Diana
+  // Vista previa (no escribe) → confirmar (mismo cálculo en el servidor, idempotente por lote) → revertir (nunca borra:
+  // los servicios del lote salen de la ficha y los clientes creados por el lote quedan inactivos, con motivo).
+  // No se importan teléfonos, claves ni filas de ejemplo. Lo importado NO crea cobros ni entra a cortes: son servicios vigentes.
+  const huellaImport = (k) => require('crypto').createHash('sha256').update(String(k)).digest('hex').slice(0, 32);
+  const refCuenta = (c) => (!c ? '' : String(c).includes('@') ? 'correo registrado' : '••' + String(c).slice(-4)); // nunca el correo completo
+  const filasOk = (f) => Array.isArray(f) && f.length <= 2001 && f.every((r) => Array.isArray(r) && r.length <= 40);
+  const existentesImport = async (allianceId) => {
+    const cl = (await db.collection(C.CLI).where('allianceId', '==', allianceId).get()).docs.map((d) => ({ id: d.id, ref: d.ref || db.collection(C.CLI).doc(d.id), ...(d.data() || {}) })).filter((c) => c.allianceId === allianceId);
+    const h = new Set(cl.flatMap((c) => (c.servicios || []).map((s) => s.claveImport).filter(Boolean)));
+    return { cl, claves: { has: (k) => h.has(huellaImport(k)) } }; // se guarda solo la huella (la clave lleva el correo de la cuenta)
+  };
+  const resumenPrevia = (p) => ({ personas: p.personas.length, servicios: p.servicios.length, omitidas: p.omitidas || 0, errores: p.errores || 0, listo: !!p.listo, loteId: p.loteId || null,
+    avisos: (p.avisos || []).filter((x) => !/^Sin costo real/.test(x.texto)).slice(0, 200), /* el costo lo pone Sublicuentas: lo importado no se liquida */ muestra: p.servicios.slice(0, 20).map((s) => ({ fila: s.fila, cliente: (p.personas.find((x) => x.clave === s.persona) || {}).nombre, servicio: s.servicio, precio: s.precioCentavos == null ? null : L(s.precioCentavos), vence: s.vence, cuenta: refCuenta(s.cuenta) })) });
+
+  if (accion === 'importar_previa') {
+    const bloqueo = soloAlianza(); if (bloqueo) return bloqueo;
+    if (!filasOk(b.filas)) return no(400, 'Archivo no válido o muy grande (máximo 2,000 filas).');
+    const ex = await existentesImport(actor.allianceId);
+    return ok(resumenPrevia(M.previaImportacion(b.filas, { allianceId: actor.allianceId, existentes: ex.claves })));
+  }
+
+  if (accion === 'importar_confirmar') {
+    const bloqueo = soloAlianza(); if (bloqueo) return bloqueo;
+    if (!filasOk(b.filas)) return no(400, 'Archivo no válido.');
+    const ex = await existentesImport(actor.allianceId);
+    const p = M.previaImportacion(b.filas, { allianceId: actor.allianceId, existentes: ex.claves });
+    const loteRef = db.collection(C.LOT).doc(`${actor.allianceId}_${idSeguro(b.loteId) || 'x'}`);
+    const previo = await loteRef.get();
+    if (previo.exists) return ok({ duplicado: true, ...(previo.data() || {}).resumen });
+    if (!p.listo) return no(409, `Corrija los errores antes de importar (${p.errores}).`);
+    if (p.loteId !== b.loteId) return no(409, 'El archivo cambió desde la vista previa. Vuelva a revisarlo.');
+    const norm = (s) => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+    const porNombre = new Map(ex.cl.map((c) => [norm(c.nombre), c]));
+    const alzRef = db.collection(C.ALZ).doc(actor.allianceId);
+    let creados = 0, reutilizados = 0;
+    const plan = p.personas.map((per) => ({ per, existente: porNombre.get(norm(per.nombre)) || null, servicios: p.servicios.filter((s) => s.persona === per.clave) }));
+    for (let i = 0; i < plan.length; i += 150) { // por tandas (límite de escrituras por transacción)
+      const tanda = plan.slice(i, i + 150);
+      await db.runTransaction(async (tx) => {
+        const a = await tx.get(alzRef); let n = Number(((a.exists && a.data()) || {}).contadorClientes || 0);
+        const prefijo = (ALZ.MARCAS[actor.allianceId] || {}).prefijo || 'ALZ';
+        for (const x of tanda) {
+          const svs = x.servicios.map((s) => ({ compraId: `imp-${p.loteId}-${s.fila}`, plataforma: canonPlat(s.servicio) || s.servicio, plataformaNombre: s.servicio, fechaRenovacion: s.vence ? dmy(s.vence) : '', cuentaRef: refCuenta(s.cuenta), perfil: s.perfil || '', precioReferenciaCentavos: s.precioCentavos, loteId: p.loteId, claveImport: huellaImport(s.clave), importadoAt: ahora }));
+          if (x.existente) { tx.set(x.existente.ref, { servicios: [...(x.existente.servicios || []), ...svs], actualizadoAt: ahora }, { merge: true }); reutilizados++; }
+          else { n += 1; tx.set(db.collection(C.CLI).doc(), { codigo: `${prefijo}-${String(n).padStart(4, '0')}`, codigoAnterior: x.per.codigo || '', allianceId: actor.allianceId, nombre: x.per.nombre, telefono: '', notas: '', estado: 'activo', servicios: svs, creadoAt: ahora, creadoPor: actor.usuario, creadoPorLote: p.loteId }); creados++; }
+        }
+        tx.set(alzRef, { contadorClientes: n }, { merge: true });
+      });
+    }
+    const resumen = { clientesNuevos: creados, clientesExistentes: reutilizados, servicios: p.servicios.length, omitidas: p.omitidas || 0 };
+    await db.runTransaction(async (tx) => { tx.set(loteRef, { allianceId: actor.allianceId, loteId: p.loteId, estado: 'aplicado', resumen, creadoAt: ahora, creadoPor: actor.usuario }); auditar(tx, db, actor, { accion: 'importar_confirmar', objetivo: loteRef.path || `${C.LOT}/${loteRef.id}`, despues: resumen }, ahora); });
+    return ok({ duplicado: false, loteId: p.loteId, ...resumen });
+  }
+
+  if (accion === 'listar_lotes') {
+    const allianceId = alianzaDe(); if (!ALZ.MARCAS[allianceId]) return no(400, 'Falta alianza.');
+    const xs = (await db.collection(C.LOT).where('allianceId', '==', allianceId).get()).docs.map((d) => d.data() || {}).filter((x) => x.allianceId === allianceId)
+      .map((x) => ({ loteId: x.loteId, estado: x.estado, resumen: x.resumen, creadoAt: x.creadoAt, revertido: x.revertido || null })).sort((a, c) => String(c.creadoAt).localeCompare(String(a.creadoAt)));
+    return ok({ lotes: xs });
+  }
+
+  if (accion === 'importar_revertir') {
+    const bloqueo = soloAlianza(); if (bloqueo) return bloqueo;
+    const loteRef = db.collection(C.LOT).doc(`${actor.allianceId}_${idSeguro(b.loteId) || 'x'}`); const ls = await loteRef.get();
+    if (!ls.exists) return no(404, 'No existe.');
+    if ((ls.data() || {}).estado === 'revertido') return ok({ duplicado: true });
+    const motivo = txt(b.motivo, 200); if (!motivo) return no(400, 'Escriba el motivo.');
+    const lote = (ls.data() || {}).loteId;
+    const ex = await existentesImport(actor.allianceId);
+    const cobros = await leerCobros(actor.allianceId);
+    let quitados = 0, inactivos = 0;
+    const tocar = ex.cl.filter((c) => (c.servicios || []).some((s) => s.loteId === lote));
+    for (let i = 0; i < tocar.length; i += 150) {
+      await db.runTransaction(async (tx) => {
+        for (const c of tocar.slice(i, i + 150)) {
+          const quedan = (c.servicios || []).filter((s) => s.loteId !== lote); quitados += (c.servicios || []).length - quedan.length;
+          const sinUso = c.creadoPorLote === lote && !quedan.length && !cobros.some((x) => x.clienteId === c.id);
+          tx.set(c.ref, { servicios: quedan, ...(sinUso ? { estado: 'inactivo', notas: `Importación revertida: ${motivo}`.slice(0, 500) } : {}), actualizadoAt: ahora }, { merge: true });
+          if (sinUso) inactivos++;
+        }
+      });
+    }
+    await db.runTransaction(async (tx) => { tx.set(loteRef, { estado: 'revertido', revertido: { motivo, por: actor.usuario, at: ahora, serviciosQuitados: quitados, clientesInactivos: inactivos } }, { merge: true }); auditar(tx, db, actor, { accion: 'importar_revertir', objetivo: `${C.LOT}/${loteRef.id}`, motivo, despues: { serviciosQuitados: quitados, clientesInactivos: inactivos } }, ahora); });
+    return ok({ serviciosQuitados: quitados, clientesInactivos: inactivos });
   }
 
   // ================================================================ R218 · Telegram de la alianza
