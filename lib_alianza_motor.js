@@ -125,7 +125,25 @@ function amortizarCosto({ costoId, costoCentavos, desde, hasta }) {
  * yaLiquidados: Set de ids incluidos en cortes anteriores (no se liquidan dos veces).
  * costosImputados: Set de claves «costoId|periodoId» ya descontadas en cortes anteriores (prepagos).
  */
-function calcularCorte({ periodoId, movimientos, anticiposCentavos = 0, yaLiquidados = new Set(), costosImputados = new Set() }) {
+/** R220 · cargos del corte que no son una renovación:
+ *  · reparto "50/50": costo que baja la ganancia (cupos vacíos de cuentas compartidas): la pérdida o el costo se reparte.
+ *  · reparto "diana": costo que Diana paga completo, venda o no venda (p. ej. Netflix VIP alquilada): se suma a lo que paga
+ *    y NO toca la ganancia. Centavo impar a favor de Sublicuentas, como siempre. */
+function aplicarCargos(t, cargos = []) {
+  const lista = [];
+  let c5050 = 0, cDiana = 0;
+  for (const c of cargos) {
+    if (!c || !c.id) throw new Error("Cargo sin identificador");
+    entero(c.costoCentavos, "costo del cargo");
+    if (!["50/50", "diana"].includes(c.reparto)) throw new Error(`Reparto no válido: ${c.reparto}`);
+    if (c.reparto === "diana") cDiana += c.costoCentavos; else c5050 += c.costoCentavos;
+    lista.push({ id: c.id, tipo: c.tipo || "", descripcion: c.descripcion || "", reparto: c.reparto, costoCentavos: c.costoCentavos });
+  }
+  if (c5050) { const r = repartir(-c5050); t.costosCentavos += c5050; t.utilidadCentavos -= c5050; t.dianaCentavos += r.dianaCentavos; t.sublicuentasCentavos += r.sublicuentasCentavos; }
+  return { lista, c5050, cDiana };
+}
+
+function calcularCorte({ periodoId, movimientos, anticiposCentavos = 0, yaLiquidados = new Set(), costosImputados = new Set(), cargos = [] }) {
   if (!Array.isArray(movimientos)) throw new TypeError("movimientos debe ser arreglo");
   entero(anticiposCentavos, "anticiposCentavos");
   const per = periodoId ? periodoPorId(periodoId) : null;
@@ -146,9 +164,13 @@ function calcularCorte({ periodoId, movimientos, anticiposCentavos = 0, yaLiquid
     items.push({ id: m.id, clienteId: m.clienteId, fechaCobro: m.fechaCobro, ingresoCentavos: m.ingresoCentavos, costoCentavos: m.costoCentavos, utilidadCentavos: m.utilidadCentavos, dianaCentavos: m.dianaCentavos, sublicuentasCentavos: m.sublicuentasCentavos, transferirCentavos: m.transferirCentavos, origenCostoId: raw.origenCostoId || "" });
     ingresosCentavos += m.ingresoCentavos; costosCentavos += m.costoCentavos; utilidadCentavos += m.utilidadCentavos; dianaCentavos += m.dianaCentavos; sublicuentasCentavos += m.sublicuentasCentavos;
   }
-  const transferenciaBrutaCentavos = costosCentavos + sublicuentasCentavos;
+  const t = { costosCentavos, utilidadCentavos, dianaCentavos, sublicuentasCentavos };
+  const cg = aplicarCargos(t, cargos);
+  ({ costosCentavos, utilidadCentavos, dianaCentavos, sublicuentasCentavos } = t);
+  const transferenciaBrutaCentavos = costosCentavos + sublicuentasCentavos + cg.cDiana;
   return {
-    periodo: per, incluidos, rechazados, items, ingresosCentavos, costosCentavos, utilidadCentavos, dianaCentavos, sublicuentasCentavos, anticiposCentavos,
+    periodo: per, incluidos, rechazados, items, cargos: cg.lista, cargosCompartidosCentavos: cg.c5050, cargosDianaCentavos: cg.cDiana,
+    ingresosCentavos, costosCentavos, utilidadCentavos, dianaCentavos, sublicuentasCentavos, anticiposCentavos,
     transferenciaBrutaCentavos, saldoCentavos: transferenciaBrutaCentavos - anticiposCentavos,
     conPerdida: utilidadCentavos < 0, bloqueados: rechazados.filter((r) => r.bloquea).map((r) => r.id), costosImputadosNuevos: [...costosUsados],
   };
@@ -179,7 +201,7 @@ function transicion(estado, accion, rol, { corte = null } = {}) {
 // Instantánea inmutable (porcentajes, costos y montos usados al aprobar) + huella para detectar cualquier cambio.
 function estable(v) { if (Array.isArray(v)) return `[${v.map(estable).join(",")}]`; if (v && typeof v === "object") return `{${Object.keys(v).sort().map((k) => JSON.stringify(k) + ":" + estable(v[k])).join(",")}}`; return JSON.stringify(v); }
 function instantanea(corte, { aprobadoPor, aprobadoAt, version = 1 } = {}) {
-  const cuerpo = { version, porcentajeDianaBp: PORCENTAJE_DIANA_BP, periodo: corte.periodo, items: corte.items, totales: { ingresosCentavos: corte.ingresosCentavos, costosCentavos: corte.costosCentavos, utilidadCentavos: corte.utilidadCentavos, dianaCentavos: corte.dianaCentavos, sublicuentasCentavos: corte.sublicuentasCentavos, anticiposCentavos: corte.anticiposCentavos, saldoCentavos: corte.saldoCentavos }, aprobadoPor, aprobadoAt };
+  const cuerpo = { version, porcentajeDianaBp: PORCENTAJE_DIANA_BP, periodo: corte.periodo, items: corte.items, ...(corte.cargos && corte.cargos.length ? { cargos: corte.cargos, cargosDianaCentavos: corte.cargosDianaCentavos } : {}), totales: { ingresosCentavos: corte.ingresosCentavos, costosCentavos: corte.costosCentavos, utilidadCentavos: corte.utilidadCentavos, dianaCentavos: corte.dianaCentavos, sublicuentasCentavos: corte.sublicuentasCentavos, anticiposCentavos: corte.anticiposCentavos, saldoCentavos: corte.saldoCentavos }, aprobadoPor, aprobadoAt };
   return { ...cuerpo, huella: crypto.createHash("sha256").update(estable(cuerpo)).digest("hex") };
 }
 function verificarInstantanea(s) { const { huella, ...cuerpo } = s || {}; return !!huella && crypto.createHash("sha256").update(estable(cuerpo)).digest("hex") === huella; }
