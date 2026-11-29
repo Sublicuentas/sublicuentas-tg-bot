@@ -57,6 +57,7 @@ if (FLAGS.keepalivePanel) {
     console.log("⏸️ Tareas de fondo DESACTIVADAS (TAREAS_FONDO_ENABLED=0): sin outbox, programador ni consolidación.");
   } else {
   startTelegramOutboxWorker();
+  try { require("./index_41_alianza_tg").iniciarAvisos(); } catch (e) { console.error("alianza_avisos_init", e?.message || e); } // R218 · avisos Publinexthn → Telegram
 
   // Consolidación de fichas duplicadas (mismo nombre + mismo teléfono).
   // Sublichat HQ y el bot responden "reinicie el bot para ejecutar la
@@ -110,6 +111,10 @@ if (FLAGS.keepalivePanel) {
         }
         return result;
       },
+    },
+    {
+      id: "alianza_publinexthn_8am", type: "daily", hour: 8, minute: 0, // R218 · vencimientos de 3 días y día de cierre del corte
+      run: () => require("./index_41_alianza_tg").tareaDiaria(),
     },
     {
       id: "recordatorios_11am",

@@ -4846,7 +4846,8 @@ bot.on("callback_query", async (q) => {
   const data = String(q.data || "");
 
   try {
-    if (data.startsWith("sj:")) { await require("./lib_sala_juntas").handleCallback(q, { db, bot }); return; } // R168 · Sala de Juntas (valida chat ↔ cuenta; responde el callback)
+    if (data.startsWith("sj:")) { await require("./lib_sala_juntas").handleCallback(q, { db, bot }); return; }
+    if (data.startsWith("alz:")) { await require("./index_41_alianza_tg").tryCallback(q, { esSuper: () => safeIsSuperAdminLocal(userId) }); return; } // R218 · Publinexthn (permisos en el módulo; responde el callback) // R168 · Sala de Juntas (valida chat ↔ cuenta; responde el callback)
     await answerCallbackSilentlySafe(q);
 
     if (!chatId) return;
@@ -7059,6 +7060,10 @@ bot.on("message", async (msg) => {
     // Oct-2026 · /start v_<token> desde "Conectar Telegram" del Panel de Socios (antes del control de acceso:
     // es justamente el paso que vincula al socio).
     if (await require("./index_36_socios_telegram").tryVincular(msg)) return;
+    // R218 · Publinexthn: /start alz_<token> y menús de Diana (antes del control de acceso: Diana no es admin ni socia;
+    // su permiso es el vínculo de Telegram de la alianza). Sublicuentas (super admin) usa /alianza.
+    if (await require("./index_41_alianza_tg").tryVincular(msg)) return;
+    if (await require("./index_41_alianza_tg").tryMensaje(msg, { esSuper: () => safeIsSuperAdminLocal(userId) })) return;
     if (await require("./lib_sala_juntas").tryVincular(msg, { db, bot })) return; // R182 · /start sj_<token> vincula Telegram para la Sala de Juntas
     // Los comandos y listas de emojis se consumen aquí una sola vez, antes
     // de los flujos de clientes y de la búsqueda libre (incluye captions).
