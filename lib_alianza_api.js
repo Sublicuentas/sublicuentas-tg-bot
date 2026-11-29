@@ -1,4 +1,4 @@
-// lib_alianza_api.js · COPIA FIEL de Sublichat HQ api/alianza.js (R221). Misma lógica en Web, APK y bot: no editar aquí sin copiar allá.
+// lib_alianza_api.js · COPIA FIEL de Sublichat HQ api/alianza.js (R222). Misma lógica en Web, APK y bot: no editar aquí sin copiar allá.
 // api/alianza.js · R213 — ETAPA B (Publinexthn): ÚNICA puerta de datos de una alianza. POST { accion, ... }.
 // --------------------------------------------------------------------------------------------------------------
 // · Diana (rol alianza_publinexthn) entra con el token «alz1.…» de api/_alianza-sesion.js. Ve y escribe SOLO lo de
@@ -94,7 +94,7 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
   const accion = txt(b.accion, 40);
   // R217 · Sublicuentas también puede crear clientes y ventas PARA Diana (quedan «pendiente de pago Diana»),
   // confirmar sus pagos y anular ventas pendientes. Trabaja «en nombre» de la alianza indicada; todo queda en bitácora.
-  const COMPARTIDAS = ['crear_cliente', 'registrar_cobro', 'confirmar_cobros', 'anular_cobro'];
+  const COMPARTIDAS = ['crear_cliente', 'registrar_cobro', 'confirmar_cobros', 'anular_cobro', 'guardar_sorteo', 'publicar_sorteo', 'realizar_sorteo']; // R222 · sorteos también
   if (actor.tipo === 'sublicuentas' && COMPARTIDAS.includes(accion)) {
     const aid = idSeguro(b.allianceId);
     if (!ALZ.MARCAS[aid]) return res.status(400).json({ ok: false, error: 'Falta alianza.' });
@@ -799,8 +799,8 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
     reglas: { ...reglasSorteo(s.reglas), montoMinimo: L(reglasSorteo(s.reglas).montoMinimoCentavos) }, estado: s.estado, aprobacion: s.aprobacion || null, totalBoletos: bol.length, participantes: new Set(bol.map((x) => x.clienteId)).size,
     ganador: s.ganador ? (completo ? s.ganador : { nombre: String(s.ganador.clienteNombre || '').split(' ')[0], codigo: s.ganador.codigo }) : null, auditoria: completo && s.auditoria ? s.auditoria : null, anulado: s.anulado || null });
 
-  if (accion === 'guardar_sorteo') { // Diana arma su sorteo (queda en borrador hasta que Sublicuentas apruebe las condiciones)
-    const bloqueo = soloAlianza(); if (bloqueo) return bloqueo;
+  if (accion === 'guardar_sorteo') { // Diana arma su sorteo (borrador hasta que Sublicuentas lo apruebe). R222 · Sublicuentas
+    // también lo crea o lo edita: lo suyo queda aprobado de una vez y puede editar aun publicado (no después de sortear).
     const titulo = txt(b.titulo, 100); if (!titulo) return no(400, 'Escriba el título.');
     const condiciones = txt(b.condiciones, 2000); if (condiciones.length < 30) return no(400, 'Escriba las condiciones completas (quién participa, cómo se gana boletos, fechas, premio y cómo se entrega).');
     const premio = { nombre: txt((b.premio || {}).nombre, 100), descripcion: txt((b.premio || {}).descripcion, 300) }; if (!premio.nombre) return no(400, 'Escriba el premio.');
@@ -812,18 +812,23 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
     let ref, antes = null;
     if (b.id) {
       const doc = await leerPropio(db, C.SOR, b.id, actor); if (!doc) return no(404, 'No existe.');
-      if (!['borrador', 'rechazado'].includes(doc.data.estado)) return no(409, 'Un sorteo aprobado o publicado no se cambia: anúlelo y cree otro.');
+      if (esAlianza && !['borrador', 'rechazado'].includes(doc.data.estado)) return no(409, 'Un sorteo aprobado o publicado no se cambia: pídale el cambio a Sublicuentas o anúlelo.');
+      if (['sorteado', 'anulado'].includes(doc.data.estado)) return no(409, 'Un sorteo realizado o anulado ya no se cambia.');
       ref = doc.ref; antes = doc.data;
     } else ref = db.collection(C.SOR).doc();
     const alzRef = db.collection(C.ALZ).doc(actor.allianceId);
     const r = await db.runTransaction(async (tx) => {
       let codigo = antes && antes.codigo;
       if (!codigo) { const a = await tx.get(alzRef); const n = Number(((a.exists && a.data()) || {}).contadorSorteos || 0) + 1; codigo = `S${n}`; tx.set(alzRef, { contadorSorteos: n }, { merge: true }); }
-      const d = { ...datos, codigo, estado: 'borrador', aprobacion: null, ...(antes ? {} : { creadoAt: ahora }) };
+      // Diana: siempre vuelve a revisión. Sublicuentas: lo nuevo queda aprobado; si edita uno publicado, sigue publicado.
+      const estado = esAlianza ? 'borrador' : (antes && antes.estado === 'activo' ? 'activo' : 'aprobado');
+      const aprobacion = esAlianza ? null : { aprobado: true, nota: antes ? 'Editado por Sublicuentas' : 'Creado por Sublicuentas', por: actor.usuario, at: ahora };
+      const d = { ...datos, codigo, estado, aprobacion, ...(antes ? {} : { creadoAt: ahora, creadoPorTipo: actor.tipo }) };
       tx.set(ref, d, { merge: true });
-      auditar(tx, db, actor, { accion: 'guardar_sorteo', objetivo: `${C.SOR}/${ref.id}`, antes: antes ? { titulo: antes.titulo, estado: antes.estado } : null, despues: { titulo, estado: 'borrador' } }, ahora);
+      auditar(tx, db, actor, { accion: 'guardar_sorteo', objetivo: `${C.SOR}/${ref.id}`, antes: antes ? { titulo: antes.titulo, estado: antes.estado, reglas: antes.reglas, fechaInicio: antes.fechaInicio, fechaFin: antes.fechaFin } : null, despues: { titulo, estado, reglas: datos.reglas, fechaInicio: fi, fechaFin: ff } }, ahora);
+      if (!esAlianza) { avisar(tx, db, { para: 'alianza', allianceId: actor.allianceId, tipo: 'sorteo_revision', ref: ref.id, texto: `🎟️ Sublicuentas ${antes ? 'editó' : 'creó'} el sorteo «${titulo}» para Publinexthn (${dmy(fi)} – ${dmy(ff)}).${estado === 'activo' ? ' Ya está publicado.' : ' Está listo para publicar.'}` }, ahora); return { id: ref.id, codigo, estado }; }
       avisar(tx, db, { para: 'sublicuentas', allianceId: actor.allianceId, tipo: 'sorteo_revision', ref: ref.id, texto: `🎟️ Publinexthn pide revisar el sorteo «${titulo}» (${dmy(fi)} – ${dmy(ff)})\nPremio: ${premio.nombre}\nRevíselo en Finanzas › Alianzas › Sorteos antes de publicarlo.` }, ahora);
-      return { id: ref.id, codigo };
+      return { id: ref.id, codigo, estado };
     });
     return ok(r);
   }
@@ -842,8 +847,7 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
     return ok({ estado });
   }
 
-  if (accion === 'publicar_sorteo') { // Diana: solo si Sublicuentas aprobó; desde aquí sus clientes lo ven en su ficha
-    const bloqueo = soloAlianza(); if (bloqueo) return bloqueo;
+  if (accion === 'publicar_sorteo') { // Diana o Sublicuentas: solo si está aprobado; desde aquí los clientes lo ven en su ficha
     const doc = await leerPropio(db, C.SOR, b.id, actor); if (!doc) return no(404, 'No existe.');
     if (doc.data.estado !== 'aprobado') return no(409, 'Primero Sublicuentas debe aprobar las condiciones.');
     await db.runTransaction(async (tx) => { tx.set(doc.ref, { estado: 'activo', publicadoAt: ahora }, { merge: true }); auditar(tx, db, actor, { accion: 'publicar_sorteo', objetivo: `${C.SOR}/${doc.id}` }, ahora); });
@@ -859,8 +863,7 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
     return ok({ sorteos: xs });
   }
 
-  if (accion === 'realizar_sorteo') { // Diana, después de la fecha final; azar criptográfico, una sola vez, con huella
-    const bloqueo = soloAlianza(); if (bloqueo) return bloqueo;
+  if (accion === 'realizar_sorteo') { // Diana o Sublicuentas, después de la fecha final; azar criptográfico, una sola vez, con huella
     const doc = await leerPropio(db, C.SOR, b.id, actor); if (!doc) return no(404, 'No existe.');
     if (doc.data.estado !== 'activo') return no(409, doc.data.estado === 'sorteado' ? 'Ese sorteo ya se realizó.' : 'El sorteo no está publicado.');
     if (hoy <= doc.data.fechaFin) return no(409, `Se sortea después del ${dmy(doc.data.fechaFin)}.`);
@@ -877,7 +880,7 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
       const auditoria = { totalBoletos: lista.length, huellaLista, posicion: azar, metodo: 'crypto.randomInt sobre la lista ordenada', at: ahora, por: actor.usuario };
       tx.set(doc.ref, { estado: 'sorteado', ganador, auditoria }, { merge: true });
       auditar(tx, db, actor, { accion: 'realizar_sorteo', objetivo: `${C.SOR}/${doc.id}`, despues: { ganador: elegido.codigo, ...auditoria } }, ahora);
-      avisar(tx, db, { para: 'sublicuentas', allianceId: actor.allianceId, tipo: 'sorteo_ganador', ref: doc.id, texto: `🏆 Publinexthn realizó el sorteo «${doc.data.titulo}»: ganó el boleto ${elegido.codigo} (${elegido.clienteCodigo}).` }, ahora);
+      avisar(tx, db, { para: esAlianza ? 'sublicuentas' : 'alianza', allianceId: actor.allianceId, tipo: 'sorteo_ganador', ref: doc.id, texto: `🏆 ${esAlianza ? 'Publinexthn' : 'Sublicuentas'} realizó el sorteo «${doc.data.titulo}»: ganó el boleto ${elegido.codigo} (${elegido.clienteCodigo}).` }, ahora);
       return { ganador, auditoria };
     });
     if (r.error) return no(409, r.error);
@@ -978,6 +981,21 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
     }
     await db.runTransaction(async (tx) => { tx.set(loteRef, { estado: 'revertido', revertido: { motivo, por: actor.usuario, at: ahora, serviciosQuitados: quitados, clientesInactivos: inactivos } }, { merge: true }); auditar(tx, db, actor, { accion: 'importar_revertir', objetivo: `${C.LOT}/${loteRef.id}`, motivo, despues: { serviciosQuitados: quitados, clientesInactivos: inactivos } }, ahora); });
     return ok({ serviciosQuitados: quitados, clientesInactivos: inactivos });
+  }
+
+  // ================================================================ R222 · ETAPA J — interruptor de la alianza
+  // Pausada: Diana no entra (ni Web, ni APK, ni bot); sus datos quedan intactos. Sirve para activar por pasos y como reversa rápida.
+  if (accion === 'estado_alianza' || accion === 'pausar_alianza' || accion === 'reanudar_alianza') {
+    const bloqueo = soloSub(); if (bloqueo) return bloqueo;
+    const allianceId = alianzaDe(); if (!ALZ.MARCAS[allianceId]) return no(400, 'Falta alianza.');
+    const ref = db.collection(C.ALZ).doc(allianceId);
+    if (accion !== 'estado_alianza') {
+      const pausada = accion === 'pausar_alianza', motivo = txt(b.motivo, 200);
+      if (pausada && !motivo) return no(400, 'Escriba el motivo.');
+      await db.runTransaction(async (tx) => { tx.set(ref, { pausada, pausa: pausada ? { motivo, por: actor.usuario, at: ahora } : null }, { merge: true }); auditar(tx, db, actor, { allianceId, accion, objetivo: `${C.ALZ}/${allianceId}`, motivo }, ahora); });
+    }
+    const sn = await ref.get(); const d = (sn.exists && sn.data()) || {};
+    return ok({ pausada: !!d.pausada, pausa: d.pausa || null });
   }
 
   // ================================================================ R218 · Telegram de la alianza

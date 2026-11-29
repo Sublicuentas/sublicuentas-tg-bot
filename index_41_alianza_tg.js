@@ -47,6 +47,7 @@ function crearAlianzaTg({ db, bot, enqueue, getDestinoChatIds, env = process.env
     cacheVinculo.set(k, { v: !!(s && s.exists && (s.data() || {}).activo), at: Date.now() });
     const v = s && s.exists ? s.data() || {} : null;
     if (!v || !v.activo || !ALZ.MARCAS[v.allianceId]) return null;
+    try { const az = await db.collection("alianzas").doc(v.allianceId).get(); if (az.exists && (az.data() || {}).pausada) return null; } catch (_) {} // R222 · alianza en pausa
     try { // retirado en Permisos → sin acceso también aquí
       const cfg = await db.collection("config").doc("sublichat_permisos").get();
       const r = cfg.exists ? ((cfg.data() || {}).retirados || {})[v.usuario] : null;
