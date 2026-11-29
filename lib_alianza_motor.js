@@ -1,0 +1,259 @@
+// lib_alianza_motor.js = COPIA FIEL de Sublichat HQ api/_alianza-motor.js · R212 · Alianza Sublicuentas × Publinexthn — MOTOR FINANCIERO PURO (Etapa C).
+// COPIA FIEL en el bot: lib_alianza_motor.js. Amplía el borrador del PR #1 del bot (lib_alianzas_publinexthn.js)
+// conservando sus nombres calcularRenovacion / calcularCorte.
+//
+// Reglas (Plan maestro Publinexthn, 28/11/2026):
+//  · Dinero SIEMPRE en centavos enteros de HNL. Nada de flotantes binarios: los montos escritos se leen como texto.
+//  · Por renovación: utilidad = ingreso confirmado − costo real atribuible; Diana 50 %, Sublicuentas 50 %.
+//    Centavo impar: queda del lado de Sublicuentas (positivo o negativo) → la suma SIEMPRE es la utilidad exacta.
+//    Diana transfiere = costo atribuible (lo adelantó Sublicuentas) + 50 % de Sublicuentas.
+//  · Solo entra al corte lo COBRADO y CONFIRMADO por Diana dentro del período (por fecha de cobro, no de vencimiento).
+//    Cobro pendiente → no suma. Costo sin verificar → esa renovación queda bloqueada (pasa al siguiente corte).
+//  · Cuenta madre compartida: el costo se reparte entre los cupos usados; los cupos vacíos son costo ocioso visible;
+//    asignado + ocioso = costo de origen, nunca más.
+//  · Prepagos: un costo de varios meses se reparte por días entre períodos; cada tramo se imputa UNA sola vez.
+//  · Cortes 1–15 y 16–último día real (28/29/30/31), en fechas de Honduras.
+//  · Un corte aprobado es inmutable (instantánea + huella); las correcciones son ajustes compensatorios.
+//  · Sin I/O: la API pone permisos (allianceId en servidor), lectura de datos y auditoría.
+// CommonJS a propósito (lo usan módulos ESM de HQ y el bot).
+"use strict";
+const crypto = require("crypto");
+
+const PORCENTAJE_DIANA_BP = 5000; // puntos base (50.00 %). Se guarda en la instantánea de cada corte.
+
+// ---------------------------------------------------------------------------------------------- dinero
+function aCentavos(valor) {
+  const s = String(valor == null ? "" : valor).trim().replace(/^L\s*/i, "").replace(/,/g, "");
+  const m = s.match(/^(-)?(\d+)(?:\.(\d{1,2}))?$/);
+  if (!m) throw new TypeError(`Monto no válido: «${valor}»`);
+  const c = Number(m[2]) * 100 + Number((m[3] || "").padEnd(2, "0"));
+  if (!Number.isSafeInteger(c)) throw new RangeError("Monto demasiado grande");
+  return m[1] ? -c : c;
+}
+function aLempiras(c) { const n = Math.abs(c), s = `L${Math.floor(n / 100).toLocaleString("en-US")}.${String(n % 100).padStart(2, "0")}`; return c < 0 ? "-" + s : s; }
+function entero(v, campo, { negativo = false } = {}) {
+  if (!Number.isSafeInteger(v) || (!negativo && v < 0)) throw new TypeError(`${campo} debe ser un entero${negativo ? "" : " no negativo"} en centavos`);
+  return v;
+}
+// Reparto 50/50 determinista: Diana recibe la mitad truncada hacia cero; Sublicuentas, el resto (incluye el centavo impar).
+function repartir(utilidadCentavos, bpDiana = PORCENTAJE_DIANA_BP) {
+  entero(utilidadCentavos, "utilidad", { negativo: true });
+  const diana = Math.trunc((utilidadCentavos * bpDiana) / 10000);
+  return { dianaCentavos: diana, sublicuentasCentavos: utilidadCentavos - diana };
+}
+
+// ---------------------------------------------------------------------------------------------- fechas (Honduras)
+const RE_YMD = /^(\d{4})-(\d{2})-(\d{2})$/;
+function ymdValida(s) { const m = RE_YMD.exec(String(s || "")); if (!m) return false; const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])); return d.getUTCMonth() === +m[2] - 1 && d.getUTCDate() === +m[3]; }
+function ultimoDiaMes(anio, mes) { return new Date(Date.UTC(anio, mes, 0)).getUTCDate(); }
+function hoyHN(now = new Date()) { return now.toLocaleDateString("en-CA", { timeZone: "America/Tegucigalpa" }); }
+/** Corte al que pertenece una fecha de cobro: «2026-11-A» (1–15) o «2026-11-B» (16–fin real del mes). */
+function periodoCorte(fechaYmd) {
+  if (!ymdValida(fechaYmd)) throw new TypeError(`Fecha no válida: «${fechaYmd}»`);
+  const [y, m, d] = fechaYmd.split("-").map(Number), mm = String(m).padStart(2, "0");
+  if (d <= 15) return { id: `${y}-${mm}-A`, inicio: `${y}-${mm}-01`, fin: `${y}-${mm}-15` };
+  return { id: `${y}-${mm}-B`, inicio: `${y}-${mm}-16`, fin: `${y}-${mm}-${String(ultimoDiaMes(y, m)).padStart(2, "0")}` };
+}
+function periodoPorId(id) { const m = /^(\d{4})-(\d{2})-(A|B)$/.exec(String(id || "")); if (!m) throw new TypeError(`Corte no válido: «${id}»`); return periodoCorte(`${m[1]}-${m[2]}-${m[3] === "A" ? "01" : "16"}`); }
+function dias(desde, hasta) { return Math.round((Date.parse(hasta + "T00:00:00Z") - Date.parse(desde + "T00:00:00Z")) / 864e5) + 1; }
+
+// ---------------------------------------------------------------------------------------------- por renovación
+function calcularRenovacion({ id, clienteId, ingresoCentavos, costoCentavos, pagadoPor = "SUBLICUENTAS", cobroConfirmado = false, costoVerificado = false, fechaCobro = "", allianceId = "publinexthn" }) {
+  if (!id || !clienteId) throw new Error("id y clienteId son obligatorios");
+  entero(ingresoCentavos, "ingresoCentavos");
+  if (costoCentavos != null) entero(costoCentavos, "costoCentavos");
+  if (pagadoPor !== "SUBLICUENTAS") throw new Error("Este convenio requiere que Sublicuentas adelante el costo");
+  const costoConocido = costoCentavos != null && costoVerificado === true;
+  const costo = costoCentavos == null ? 0 : costoCentavos;
+  const utilidadCentavos = ingresoCentavos - costo;
+  const { dianaCentavos, sublicuentasCentavos } = repartir(utilidadCentavos);
+  return {
+    id, clienteId, allianceId, fechaCobro, ingresoCentavos, costoCentavos: costoCentavos == null ? null : costo, utilidadCentavos, dianaCentavos, sublicuentasCentavos,
+    transferirCentavos: costo + sublicuentasCentavos, pagadoPor,
+    cobroConfirmado: cobroConfirmado === true, costoVerificado: costoConocido,
+    liquidable: cobroConfirmado === true && costoConocido,
+    motivo: cobroConfirmado !== true ? "cobro_pendiente" : !costoConocido ? "costo_por_verificar" : "",
+  };
+}
+
+// ---------------------------------------------------------------------------------------------- costos reales
+/**
+ * Cuenta madre / fija compartida: reparte el costo entre los cupos asignados en el período.
+ * asignaciones: [{ renovacionId, cupos = 1 }]. Devuelve { porRenovacion: {id: centavos}, ociosoCentavos }.
+ * Cada cupo vale costo/capacidad; los centavos sobrantes van, en orden estable, a los primeros cupos USADOS.
+ */
+function distribuirCostoCuenta({ cuentaId, costoCentavos, capacidad, asignaciones = [] }) {
+  entero(costoCentavos, "costoCentavos");
+  if (!Number.isSafeInteger(capacidad) || capacidad < 1) throw new TypeError("capacidad debe ser un entero ≥ 1");
+  const usados = asignaciones.reduce((a, x) => a + (x.cupos == null ? 1 : x.cupos), 0);
+  if (usados > capacidad) throw new Error(`La cuenta ${cuentaId || ""} tiene ${capacidad} cupos y se asignaron ${usados}`.replace("  ", " "));
+  const ids = new Set();
+  for (const x of asignaciones) { if (!x.renovacionId || ids.has(x.renovacionId)) throw new Error("Asignación duplicada o sin renovación"); ids.add(x.renovacionId); }
+  const base = Math.floor(costoCentavos / capacidad); let resto = costoCentavos - base * capacidad;
+  const porRenovacion = {};
+  for (const x of asignaciones.slice().sort((a, z) => String(a.renovacionId).localeCompare(String(z.renovacionId)))) {
+    const n = x.cupos == null ? 1 : x.cupos; let c = base * n;
+    const extra = Math.min(resto, n); c += extra; resto -= extra;
+    porRenovacion[x.renovacionId] = c;
+  }
+  const asignado = Object.values(porRenovacion).reduce((a, v) => a + v, 0);
+  return { cuentaId, costoCentavos, capacidad, cuposUsados: usados, cuposVacios: capacidad - usados, porRenovacion, asignadoCentavos: asignado, ociosoCentavos: costoCentavos - asignado };
+}
+
+/**
+ * Prepago / contrato de varios meses: reparte el costo por días entre los cortes que cubre.
+ * Devuelve [{ periodoId, desde, hasta, dias, centavos }] cuya suma es EXACTAMENTE el costo.
+ */
+function amortizarCosto({ costoId, costoCentavos, desde, hasta }) {
+  entero(costoCentavos, "costoCentavos");
+  if (!ymdValida(desde) || !ymdValida(hasta) || hasta < desde) throw new TypeError("Período del costo no válido");
+  const total = dias(desde, hasta), tramos = [];
+  let cursor = desde;
+  while (cursor <= hasta) {
+    const p = periodoCorte(cursor), fin = p.fin < hasta ? p.fin : hasta;
+    tramos.push({ costoId, periodoId: p.id, desde: cursor, hasta: fin, dias: dias(cursor, fin) });
+    const d = new Date(Date.parse(fin + "T00:00:00Z") + 864e5); cursor = d.toISOString().slice(0, 10);
+  }
+  let acum = 0;
+  tramos.forEach((t, i) => { t.centavos = i === tramos.length - 1 ? costoCentavos - acum : Math.floor((costoCentavos * t.dias) / total); acum += t.centavos; });
+  return tramos;
+}
+
+// ---------------------------------------------------------------------------------------------- corte quincenal
+/**
+ * movimientos: renovaciones ya calculadas (calcularRenovacion) o datos crudos con los mismos campos.
+ * yaLiquidados: Set de ids incluidos en cortes anteriores (no se liquidan dos veces).
+ * costosImputados: Set de claves «costoId|periodoId» ya descontadas en cortes anteriores (prepagos).
+ */
+function calcularCorte({ periodoId, movimientos, anticiposCentavos = 0, yaLiquidados = new Set(), costosImputados = new Set() }) {
+  if (!Array.isArray(movimientos)) throw new TypeError("movimientos debe ser arreglo");
+  entero(anticiposCentavos, "anticiposCentavos");
+  const per = periodoId ? periodoPorId(periodoId) : null;
+  const ids = new Set(), rechazados = [], incluidos = [], items = [], costosUsados = new Set();
+  let ingresosCentavos = 0, costosCentavos = 0, utilidadCentavos = 0, dianaCentavos = 0, sublicuentasCentavos = 0;
+  for (const raw of movimientos) {
+    if (!raw || !raw.id || ids.has(raw.id)) throw new Error("Movimiento duplicado o sin identificador");
+    ids.add(raw.id);
+    const m = raw.liquidable === undefined || raw.motivo === undefined ? calcularRenovacion(raw) : raw;
+    if (yaLiquidados.has(m.id)) { rechazados.push({ id: m.id, motivo: "ya_liquidado" }); continue; }
+    if (!m.cobroConfirmado) { rechazados.push({ id: m.id, motivo: "cobro_pendiente" }); continue; }
+    if (per && !(m.fechaCobro >= per.inicio && m.fechaCobro <= per.fin)) { rechazados.push({ id: m.id, motivo: "fuera_del_corte" }); continue; }
+    if (!m.costoVerificado) { rechazados.push({ id: m.id, motivo: "costo_por_verificar", bloquea: true }); continue; }
+    const claveCosto = raw.origenCostoId ? `${raw.origenCostoId}|${raw.periodoCostoId || periodoId || ""}` : "";
+    if (claveCosto && (costosImputados.has(claveCosto) || costosUsados.has(claveCosto)) && !raw.costoCompartido) { rechazados.push({ id: m.id, motivo: "costo_ya_imputado", bloquea: true }); continue; }
+    if (claveCosto) costosUsados.add(claveCosto);
+    incluidos.push(m.id);
+    items.push({ id: m.id, clienteId: m.clienteId, fechaCobro: m.fechaCobro, ingresoCentavos: m.ingresoCentavos, costoCentavos: m.costoCentavos, utilidadCentavos: m.utilidadCentavos, dianaCentavos: m.dianaCentavos, sublicuentasCentavos: m.sublicuentasCentavos, transferirCentavos: m.transferirCentavos, origenCostoId: raw.origenCostoId || "" });
+    ingresosCentavos += m.ingresoCentavos; costosCentavos += m.costoCentavos; utilidadCentavos += m.utilidadCentavos; dianaCentavos += m.dianaCentavos; sublicuentasCentavos += m.sublicuentasCentavos;
+  }
+  const transferenciaBrutaCentavos = costosCentavos + sublicuentasCentavos;
+  return {
+    periodo: per, incluidos, rechazados, items, ingresosCentavos, costosCentavos, utilidadCentavos, dianaCentavos, sublicuentasCentavos, anticiposCentavos,
+    transferenciaBrutaCentavos, saldoCentavos: transferenciaBrutaCentavos - anticiposCentavos,
+    conPerdida: utilidadCentavos < 0, bloqueados: rechazados.filter((r) => r.bloquea).map((r) => r.id), costosImputadosNuevos: [...costosUsados],
+  };
+}
+
+// ---------------------------------------------------------------------------------------------- estados del corte
+const ESTADOS = ["BORRADOR", "EN_REVISION", "APROBADO", "TRANSFERENCIA_REPORTADA", "LIQUIDADO", "AJUSTADO"];
+const TRANSICIONES = {
+  enviar_revision: { de: ["BORRADOR"], a: "EN_REVISION", roles: ["alianza", "admin"] },
+  devolver: { de: ["EN_REVISION"], a: "BORRADOR", roles: ["admin"] },
+  aprobar: { de: ["EN_REVISION"], a: "APROBADO", roles: ["admin"] },
+  reportar_transferencia: { de: ["APROBADO", "TRANSFERENCIA_REPORTADA"], a: "TRANSFERENCIA_REPORTADA", roles: ["alianza", "admin"] },
+  liquidar: { de: ["TRANSFERENCIA_REPORTADA"], a: "LIQUIDADO", roles: ["admin"] },
+  ajustar: { de: ["APROBADO", "TRANSFERENCIA_REPORTADA", "LIQUIDADO", "AJUSTADO"], a: "AJUSTADO", roles: ["admin"] },
+};
+function transicion(estado, accion, rol, { corte = null } = {}) {
+  const t = TRANSICIONES[accion];
+  if (!t) throw new Error(`Acción desconocida: ${accion}`);
+  if (!t.de.includes(estado)) throw new Error(`No se puede «${accion}» un corte en estado ${estado}`);
+  if (!t.roles.includes(rol)) throw new Error(`El rol ${rol} no puede «${accion}»`);
+  if (accion === "aprobar" && corte) {
+    if (corte.bloqueados && corte.bloqueados.length) throw new Error(`Hay ${corte.bloqueados.length} renovación(es) con costo por verificar: concílielas o exclúyalas antes de aprobar`);
+    if (corte.conPerdida && !corte.perdidaRevisada) throw new Error("El corte tiene pérdida: requiere revisión explícita antes de aprobar");
+  }
+  return t.a;
+}
+
+// Instantánea inmutable (porcentajes, costos y montos usados al aprobar) + huella para detectar cualquier cambio.
+function estable(v) { if (Array.isArray(v)) return `[${v.map(estable).join(",")}]`; if (v && typeof v === "object") return `{${Object.keys(v).sort().map((k) => JSON.stringify(k) + ":" + estable(v[k])).join(",")}}`; return JSON.stringify(v); }
+function instantanea(corte, { aprobadoPor, aprobadoAt, version = 1 } = {}) {
+  const cuerpo = { version, porcentajeDianaBp: PORCENTAJE_DIANA_BP, periodo: corte.periodo, items: corte.items, totales: { ingresosCentavos: corte.ingresosCentavos, costosCentavos: corte.costosCentavos, utilidadCentavos: corte.utilidadCentavos, dianaCentavos: corte.dianaCentavos, sublicuentasCentavos: corte.sublicuentasCentavos, anticiposCentavos: corte.anticiposCentavos, saldoCentavos: corte.saldoCentavos }, aprobadoPor, aprobadoAt };
+  return { ...cuerpo, huella: crypto.createHash("sha256").update(estable(cuerpo)).digest("hex") };
+}
+function verificarInstantanea(s) { const { huella, ...cuerpo } = s || {}; return !!huella && crypto.createHash("sha256").update(estable(cuerpo)).digest("hex") === huella; }
+/** Corrección de un corte cerrado: asiento compensatorio (no se edita el original). */
+function ajusteCompensatorio({ corteId, motivo, deltaIngresoCentavos = 0, deltaCostoCentavos = 0, por, at }) {
+  if (!corteId || !String(motivo || "").trim()) throw new Error("El ajuste exige corte y motivo");
+  entero(deltaIngresoCentavos, "deltaIngreso", { negativo: true }); entero(deltaCostoCentavos, "deltaCosto", { negativo: true });
+  const util = deltaIngresoCentavos - deltaCostoCentavos, r = repartir(util);
+  return { tipo: "AJUSTE", corteId, motivo: String(motivo).trim(), deltaIngresoCentavos, deltaCostoCentavos, utilidadCentavos: util, ...r, transferirCentavos: deltaCostoCentavos + r.sublicuentasCentavos, por, at };
+}
+
+// ---------------------------------------------------------------------------------------------- lotes (doble clic)
+/** Clave idempotente de un lote: mismos movimientos + misma acción ⇒ misma clave, sin importar el orden. */
+function claveLote(accion, ids, allianceId = "publinexthn") {
+  const lista = [...new Set((ids || []).map(String))].sort();
+  if (!lista.length) throw new Error("Lote vacío");
+  return crypto.createHash("sha256").update(`${allianceId}|${accion}|${lista.join(",")}`).digest("hex").slice(0, 32);
+}
+/** Confirmación de cobros en lote: devuelve solo lo que falta confirmar (repetir no duplica). */
+function confirmarCobrosLote(confirmados, ids) { const ya = new Set(confirmados || []), nuevos = []; for (const id of new Set(ids || [])) if (!ya.has(id)) nuevos.push(id); return { nuevos, repetidos: (ids || []).length - nuevos.length }; }
+
+// ---------------------------------------------------------------------------------------------- importación del Excel de Diana
+const COLS = { codigo: ["codigo cliente", "id externo", "codigo"], cliente: ["nombre cliente", "cliente"], servicio: ["servicio"], precio: ["precio venta hnl", "precio venta l", "precio"], cuenta: ["correo cuenta administrada", "cuenta id", "cuenta"], perfil: ["perfil o cupo", "perfil"], inicio: ["fecha inicio aaaa-mm-dd", "fecha inicio"], vence: ["fecha vencimiento aaaa-mm-dd", "fecha vencimiento"], tipoCosto: ["tipo costo"], costo: ["costo real hnl", "costo atribuido l", "costo"], costoDesde: ["periodo costo inicio"], costoHasta: ["periodo costo fin"], estadoCobro: ["estado cobro", "estado pago"], cuentaFija: ["cuenta fija id"], proveedor: ["proveedor / referencia", "proveedor"], obs: ["observaciones", "notas"], telefono: ["telefono", "teléfono", "celular", "whatsapp"], clave: ["contrasena", "contraseña", "password", "clave", "pin"] };
+const sinAcentos = (s) => String(s == null ? "" : s).normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/\s+/g, " ").trim();
+function mapearEncabezados(encabezados) {
+  const idx = {};
+  encabezados.forEach((h, i) => { const k = sinAcentos(h); for (const [campo, alias] of Object.entries(COLS)) if (idx[campo] == null && alias.includes(k)) idx[campo] = i; });
+  return idx;
+}
+const RE_MAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+/**
+ * Vista previa de importación (no escribe). filas: arrays tal como vienen del XLSX, la primera es el encabezado.
+ * Devuelve personas (sin duplicar), servicios (uno por fila), avisos por fila y totales. Cobro por defecto PENDIENTE.
+ */
+function previaImportacion(filas, { allianceId = "publinexthn", existentes = new Set() } = {}) {
+  if (!Array.isArray(filas) || filas.length < 2) return { personas: [], servicios: [], avisos: [{ fila: 0, nivel: "error", texto: "El archivo no trae filas de datos." }], omitidas: 0 };
+  const idx = mapearEncabezados(filas[0]), avisos = [], personas = new Map(), servicios = [], vistos = new Set();
+  if (idx.telefono != null) avisos.push({ fila: 1, nivel: "aviso", texto: "La columna de teléfono se IGNORA: no se importan teléfonos." });
+  if (idx.clave != null) avisos.push({ fila: 1, nivel: "aviso", texto: "La columna de contraseñas/claves se IGNORA: se transfieren por un medio seguro aparte." });
+  for (const c of ["cliente", "servicio", "precio", "vence"]) if (idx[c] == null) avisos.push({ fila: 1, nivel: "error", texto: `Falta la columna «${c}».` });
+  let omitidas = 0;
+  filas.slice(1).forEach((f, i) => {
+    const n = i + 2, v = (c) => (idx[c] == null ? "" : f[idx[c]]), txt = (c) => String(v(c) == null ? "" : v(c)).trim();
+    if (!f || f.every((x) => x == null || String(x).trim() === "")) return;
+    if (/ejemplo|demostraci|ilustrativ/i.test(`${txt("codigo")} ${txt("obs")} ${txt("cliente")}`)) { omitidas++; avisos.push({ fila: n, nivel: "aviso", texto: "Fila de ejemplo: se omite." }); return; }
+    const nombre = txt("cliente"), servicio = txt("servicio");
+    if (!nombre || !servicio) { avisos.push({ fila: n, nivel: "error", texto: "Falta cliente o servicio." }); return; }
+    let precio = null, costo = null;
+    try { precio = aCentavos(v("precio")); } catch (_) { avisos.push({ fila: n, nivel: "error", texto: `Precio no válido: «${txt("precio")}».` }); }
+    if (txt("costo")) { try { costo = aCentavos(v("costo")); } catch (_) { avisos.push({ fila: n, nivel: "error", texto: `Costo no válido: «${txt("costo")}».` }); } }
+    else avisos.push({ fila: n, nivel: "aviso", texto: "Sin costo real: quedará «costo por verificar» (no se liquida hasta conciliarlo)." });
+    if (/usd|\$|eur/i.test(`${txt("precio")} ${txt("costo")}`)) avisos.push({ fila: n, nivel: "aviso", texto: "Moneda distinta de lempiras: indique el tipo de cambio." });
+    const fecha = (c) => { const x = v(c); if (x instanceof Date) return x.toISOString().slice(0, 10); const s = String(x == null ? "" : x).trim(); return s; };
+    const inicio = fecha("inicio"), vence = fecha("vence");
+    if (vence && !ymdValida(vence)) avisos.push({ fila: n, nivel: "error", texto: `Vencimiento no válido: «${vence}» (use AAAA-MM-DD).` });
+    if (inicio && !ymdValida(inicio)) avisos.push({ fila: n, nivel: "error", texto: `Inicio no válido: «${inicio}».` });
+    if (ymdValida(inicio) && ymdValida(vence) && vence < inicio) avisos.push({ fila: n, nivel: "error", texto: "El vencimiento es anterior al inicio." });
+    const cuenta = txt("cuenta");
+    if (cuenta && cuenta.includes("@") && !RE_MAIL.test(cuenta)) avisos.push({ fila: n, nivel: "aviso", texto: `Correo de cuenta no válido: «${cuenta}».` });
+    const codigo = txt("codigo"), claveP = codigo ? `c:${sinAcentos(codigo)}` : `n:${sinAcentos(nombre)}`;
+    if (!personas.has(claveP)) personas.set(claveP, { clave: claveP, codigo, nombre, allianceId, servicios: 0, filas: [] });
+    const p = personas.get(claveP); p.servicios++; p.filas.push(n);
+    const claveS = [claveP, sinAcentos(servicio), sinAcentos(cuenta), vence].join("|");
+    if (vistos.has(claveS) || existentes.has(claveS)) { avisos.push({ fila: n, nivel: "error", texto: "Duplicado: mismo cliente, servicio, cuenta y vencimiento." }); return; }
+    vistos.add(claveS);
+    servicios.push({ fila: n, clave: claveS, persona: claveP, servicio, precioCentavos: precio, costoCentavos: costo, costoVerificado: false, cuenta, perfil: txt("perfil"), inicio, vence, tipoCosto: txt("tipoCosto"), costoDesde: fecha("costoDesde"), costoHasta: fecha("costoHasta"), cuentaFijaId: txt("cuentaFija"), proveedor: txt("proveedor"), estadoCobro: "PENDIENTE", allianceId });
+  });
+  const errores = avisos.filter((a) => a.nivel === "error").length;
+  return { personas: [...personas.values()], servicios, avisos, omitidas, errores, listo: errores === 0 && servicios.length > 0, loteId: servicios.length ? claveLote("importar", servicios.map((s) => s.clave), allianceId) : "" };
+}
+
+module.exports = {
+  PORCENTAJE_DIANA_BP, aCentavos, aLempiras, repartir, hoyHN, periodoCorte, periodoPorId, ultimoDiaMes,
+  calcularRenovacion, distribuirCostoCuenta, amortizarCosto, calcularCorte,
+  ESTADOS, transicion, instantanea, verificarInstantanea, ajusteCompensatorio,
+  claveLote, confirmarCobrosLote, mapearEncabezados, previaImportacion,
+};
