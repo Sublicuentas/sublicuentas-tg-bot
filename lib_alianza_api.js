@@ -1,4 +1,4 @@
-// lib_alianza_api.js · COPIA FIEL de Sublichat HQ api/alianza.js (R228). Misma lógica en Web, APK y bot: no editar aquí sin copiar allá.
+// lib_alianza_api.js · COPIA FIEL de Sublichat HQ api/alianza.js (R229). Misma lógica en Web, APK y bot: no editar aquí sin copiar allá.
 // api/alianza.js · R213 — ETAPA B (Publinexthn): ÚNICA puerta de datos de una alianza. POST { accion, ... }.
 // --------------------------------------------------------------------------------------------------------------
 // · Diana (rol alianza_publinexthn) entra con el token «alz1.…» de api/_alianza-sesion.js. Ve y escribe SOLO lo de
@@ -13,6 +13,7 @@ const admin = require('firebase-admin');
 const ALZ = require('./lib_alianza_sesion.js');
 const PERMISOS = { esSupervisor: () => false, claveUsuario: () => '' }; // en el bot no hay sesiones web: el actor lo arma index_41
 const M = require('./lib_alianza_motor.js'); // R212 · motor del 50/50 (centavos)
+const SST = require('./lib_sorteo_temas.js'); // R229 · temas, emojis y premios de todo tipo en los sorteos
 
 function getApp() {
   if (admin.apps.length) return admin.app();
@@ -47,6 +48,108 @@ async function resolverActor(db, req, { verifyIdToken, env } = {}) {
   if (ALZ.esRolAlianza(user.role)) return { ok: false, status: 403, error: 'Use el acceso de la alianza.' };
   if (!PERMISOS.esSupervisor(user)) return { ok: false, status: 403, error: 'Solo Sublicuentas consulta las alianzas.' };
   return { ok: true, actor: { tipo: 'sublicuentas', usuario: PERMISOS.claveUsuario(user), allianceId: null } };
+}
+
+// ------------------------------------------------------------------ R229 · Diana ES Publinexthn
+// Todo lo que en Sublicuentas está a nombre de la socia (vendedor «Diana») pasa a la cartera de Publinexthn: lo actual
+// y lo que entre después. Se COPIA (Sublicuentas no pierde ni borra nada), es idempotente (huella por cliente + compra) y
+// no crea cobros: igual que el Excel, son servicios vigentes que solo cuentan en cortes cuando se cobren desde el inicio.
+// Teléfonos no se pasan (misma regla del Excel). Correo y clave van SOLO a la ficha del cliente, nunca a avisos ni lotes.
+const SOCIAS_ALIANZA = Object.freeze({ publinexthn: ['diana'] });
+const normVend = (v) => String(v || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+const huellaSocia = (k) => require('crypto').createHash('sha256').update(String(k)).digest('hex').slice(0, 32);
+const ymdDeDmy = (f) => { const m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(String(f || '').trim()); return m ? `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}` : (/^\d{4}-\d{2}-\d{2}/.test(String(f || '')) ? String(f).slice(0, 10) : ''); };
+function esDeSocia(aid, s = {}, c = {}) {
+  const socias = SOCIAS_ALIANZA[aid] || [];
+  const v = normVend(s.vendedor_norm || s.vendedor || c.vendedor_norm || c.vendedor || (Array.isArray(c.vendedores) ? c.vendedores[0] : ''));
+  return socias.some((x) => v === x || v.startsWith(x + ' '));
+}
+async function planSocia(db, aid) {
+  const [subli, propios] = await Promise.all([db.collection('clientes').get(), db.collection(C.CLI).where('allianceId', '==', aid).get()]);
+  const cl = propios.docs.map((d) => ({ id: d.id, ref: d.ref || db.collection(C.CLI).doc(d.id), ...(d.data() || {}) })).filter((c) => c.allianceId === aid);
+  const ya = new Set(cl.flatMap((c) => (c.servicios || []).map((x) => x.claveImport).filter(Boolean)));
+  const dondeEsta = new Map(); cl.forEach((c) => (c.servicios || []).forEach((x, i) => { if (x.claveImport && x.origen === 'sublicuentas') dondeEsta.set(x.claveImport, { c, i }); }));
+  const personas = [], cambios = new Map(); // cambios: renovaciones, cuenta o clave nuevas en Sublicuentas → se actualizan en la copia
+  for (const d of subli.docs) {
+    const c = d.data() || {}; if (c.archivado === true || c.eliminado === true) continue;
+    const svs = (Array.isArray(c.servicios) ? c.servicios : []).map((s, i) => ({ s: s || {}, i })).filter(({ s }) => s.archivado !== true && esDeSocia(aid, s, c));
+    if (!svs.length) continue;
+    const nuevos = svs.map(({ s, i }) => {
+      const id = String(s.compraId || i), clave = huellaSocia(`subli:${d.id}:${id}`);
+      const p0 = (Array.isArray(s.perfiles) && s.perfiles[0]) || {};
+      const vence = ymdDeDmy(s.fechaRenovacion);
+      const precio = Number(String(s.precio == null ? '' : s.precio).replace(/[^0-9.]/g, ''));
+      return { clave, servicio: { plataforma: String(s.plataforma || '').slice(0, 60), plataformaNombre: String(s.plataformaNombre || s.plataforma || '').slice(0, 60), fechaRenovacion: vence ? `${vence.slice(8, 10)}/${vence.slice(5, 7)}/${vence.slice(0, 4)}` : '', diaPago: vence ? Number(vence.slice(8, 10)) : null,
+        correo: String(s.correo || p0.correo || '').slice(0, 120), clave: String(s.clave || s.password || s.contrasena || p0.clave || '').slice(0, 120), perfil: String(p0.nombre || s.perfil || '').slice(0, 60), nombrePerfil: String(p0.nombre || s.perfil || c.nombre || '').slice(0, 60), pinPerfil: String(s.pinPerfil || p0.pin || '').slice(0, 12), dispositivo: String(p0.dispositivo || s.dispositivo || '').slice(0, 10),
+        precioReferenciaCentavos: Number.isFinite(precio) && precio > 0 ? Math.round(precio * 100) : null, origen: 'sublicuentas', clienteSubliId: d.id, compraIdSubli: id, claveImport: clave } };
+    });
+    for (const x of nuevos) {
+      const e = dondeEsta.get(x.clave); if (!e) continue;
+      const act = e.c.servicios[e.i], campos = ['fechaRenovacion', 'diaPago', 'correo', 'clave', 'perfil', 'pinPerfil', 'dispositivo', 'plataforma', 'plataformaNombre'].filter((k) => String(act[k] == null ? '' : act[k]) !== String(x.servicio[k] == null ? '' : x.servicio[k]) && !(k === 'clave' && !x.servicio.clave));
+      if (campos.length) { const lst = cambios.get(e.c.id) || { c: e.c, cambios: [] }; lst.cambios.push({ i: e.i, datos: Object.fromEntries(campos.map((k) => [k, x.servicio[k]])) }); cambios.set(e.c.id, lst); }
+    }
+    nuevos.splice(0, nuevos.length, ...nuevos.filter((x) => !ya.has(x.clave)));
+    if (nuevos.length) personas.push({ clienteSubliId: d.id, nombre: String(c.nombre || 'Cliente').slice(0, 80), codigoSubli: String(c.codigo || c.codigoCliente || '').slice(0, 30), nuevos });
+  }
+  const loteId = 'subli-' + huellaSocia(personas.flatMap((p) => p.nuevos.map((x) => x.clave)).sort().join('|')).slice(0, 16);
+  return { personas, cl, loteId, servicios: personas.reduce((a, p) => a + p.nuevos.length, 0), cambios: [...cambios.values()], actualizados: [...cambios.values()].reduce((a, x) => a + x.cambios.length, 0) };
+}
+// Vista previa SIN correos ni claves.
+const resumenSocia = (p) => ({ loteId: p.loteId, clientes: p.personas.length, servicios: p.servicios, actualizados: p.actualizados || 0, lista: p.personas.slice(0, 300).map((x) => ({ nombre: x.nombre, codigoSubli: x.codigoSubli, servicios: x.nuevos.map((n) => ({ plataforma: n.servicio.plataformaNombre || n.servicio.plataforma, vence: n.servicio.fechaRenovacion, conAcceso: !!(n.servicio.correo || n.servicio.clave) })) })) });
+async function aplicarSocia(db, aid, actor, ahora, p) {
+  let actualizados = 0;
+  for (let i = 0; i < (p.cambios || []).length; i += 150) { // renovaciones y cambios de cuenta hechos en Sublicuentas
+    await db.runTransaction(async (tx) => {
+      for (const x of p.cambios.slice(i, i + 150)) {
+        const svs = (x.c.servicios || []).slice(); x.cambios.forEach((k) => { svs[k.i] = { ...svs[k.i], ...k.datos, sincronizadoAt: ahora }; actualizados++; });
+        x.c.servicios = svs; tx.set(x.c.ref, { servicios: svs, actualizadoAt: ahora }, { merge: true });
+      }
+    });
+  }
+  if (!p.servicios) return { clientesNuevos: 0, clientesExistentes: 0, servicios: 0, fichas: 0, actualizados };
+  const norm = (x) => normVend(x);
+  const porSubli = new Map(p.cl.filter((c) => c.clienteSubliId).map((c) => [c.clienteSubliId, c]));
+  const porNombre = new Map(p.cl.map((c) => [norm(c.nombre), c]));
+  const alzRef = db.collection(C.ALZ).doc(aid);
+  let creados = 0, reutilizados = 0, fichas = 0;
+  for (let i = 0; i < p.personas.length; i += 150) {
+    const tanda = p.personas.slice(i, i + 150);
+    await db.runTransaction(async (tx) => {
+      const a = await tx.get(alzRef); let n = Number(((a.exists && a.data()) || {}).contadorClientes || 0);
+      const prefijo = (ALZ.MARCAS[aid] || {}).prefijo || 'ALZ';
+      for (const x of tanda) {
+        const ex = porSubli.get(x.clienteSubliId) || porNombre.get(norm(x.nombre)) || null;
+        const svs = x.nuevos.map((v) => ({ ...v.servicio, compraId: `subli-${x.clienteSubliId}-${v.servicio.compraIdSubli}`.slice(0, 120), loteId: p.loteId, importadoAt: ahora }));
+        const ref = ex ? ex.ref : db.collection(C.CLI).doc();
+        let token = ex ? ex.tokenAcceso || '' : '';
+        if (svs.some((v) => v.correo || v.clave) && !token) { token = require('crypto').randomBytes(16).toString('base64url'); tx.set(db.collection('enlaces').doc(token), { tipo: 'beneficiario', beneficiarioKey: 'titular', coleccion: C.CLI, allianceId: aid, clienteId: ref.id, activo: true, creadoAt: ahora, creadoPorLote: p.loteId }); fichas++; }
+        if (ex) { const todos = [...(ex.servicios || []), ...svs]; ex.servicios = todos; tx.set(ref, { servicios: todos, clienteSubliId: ex.clienteSubliId || x.clienteSubliId, ...(token ? { tokenAcceso: token } : {}), estado: 'activo', actualizadoAt: ahora }, { merge: true }); reutilizados++; }
+        else { n += 1; const nuevo = { codigo: `${prefijo}-${String(n).padStart(4, '0')}`, codigoAnterior: x.codigoSubli || '', allianceId: aid, nombre: x.nombre, telefono: '', notas: 'Pasado desde Sublicuentas (vendedor Diana).', estado: 'activo', servicios: svs, clienteSubliId: x.clienteSubliId, ...(token ? { tokenAcceso: token } : {}), creadoAt: ahora, creadoPor: actor.usuario, creadoPorLote: p.loteId };
+          tx.set(ref, nuevo); creados++; const reg = { id: ref.id, ref, ...nuevo }; porSubli.set(x.clienteSubliId, reg); porNombre.set(norm(x.nombre), reg); }
+      }
+      tx.set(alzRef, { contadorClientes: n }, { merge: true });
+    });
+  }
+  const resumen = { clientesNuevos: creados, clientesExistentes: reutilizados, servicios: p.servicios, fichas, actualizados, origen: 'sublicuentas' };
+  const loteRef = db.collection(C.LOT).doc(`${aid}_${p.loteId}`);
+  await db.runTransaction(async (tx) => {
+    tx.set(loteRef, { allianceId: aid, loteId: p.loteId, tipo: 'socia', estado: 'aplicado', resumen, creadoAt: ahora, creadoPor: actor.usuario });
+    tx.set(db.collection(C.ALZ).doc(aid), { sociaSync: { at: ahora, por: actor.usuario, auto: true } }, { merge: true });
+    auditar(tx, db, actor, { allianceId: aid, accion: 'traer_socia', objetivo: `${C.LOT}/${loteRef.id}`, despues: resumen }, ahora);
+  });
+  return resumen;
+}
+// Lo que entre después: al abrir «Mis clientes» (Diana o Sublicuentas) se pasa solo lo nuevo, como máximo cada 10 minutos,
+// y solo después de que Sublicuentas confirmó la primera vez (sociaSync.auto).
+async function sincronizarSociaAuto(db, aid, actor, ahora) {
+  try {
+    if (!SOCIAS_ALIANZA[aid]) return null;
+    const a = await db.collection(C.ALZ).doc(aid).get(); const st = ((a.exists && a.data()) || {}).sociaSync || {};
+    if (!st.auto || (st.revisadoAt && Date.parse(ahora) - Date.parse(st.revisadoAt) < 10 * 60000)) return null;
+    await db.collection(C.ALZ).doc(aid).set({ sociaSync: { ...st, revisadoAt: ahora } }, { merge: true });
+    const p = await planSocia(db, aid); if (!p.servicios && !p.actualizados) return null;
+    return aplicarSocia(db, aid, { ...actor, usuario: `${actor.usuario || 'auto'} (automático)` }, ahora, p);
+  } catch (_) { return null; } // nunca bloquea la lista
 }
 
 // Documento visible para el actor, o null (no existe / de otra alianza: misma respuesta).
@@ -120,6 +223,7 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
   if (accion === 'listar_clientes') {
     // Alianza: SIEMPRE su allianceId (b.allianceId se ignora). Sublicuentas: todas, o una si la pide.
     const filtro = esAlianza ? actor.allianceId : (b.allianceId ? idSeguro(b.allianceId) : null);
+    if (filtro && ALZ.MARCAS[filtro]) await sincronizarSociaAuto(db, filtro, actor, ahora); // R229 · lo nuevo de Diana en Sublicuentas
     const q = filtro ? db.collection(C.CLI).where('allianceId', '==', filtro) : db.collection(C.CLI);
     const snap = await q.get();
     const clientes = snap.docs.map((d) => vista(d.id, d.data() || {}))
@@ -763,6 +867,13 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
   const dmy = (ymd) => { const [y, m, d] = String(ymd).split('-'); return `${d}/${m}/${y}`; };
   const RE_IDENTIDAD = /\b\d{4}[-\s]?\d{4}[-\s]?\d{5}\b/; // número de identidad hondureño: nunca se guarda
 
+  // R229 · los mismos logos de bancos y billeteras que usa Sublicuentas (biblioteca /assets/metodos-pago-sprite.jpg)
+  function logoBanco(k, nombre) {
+    const LOGOS = ['tigo', 'atlantida', 'bac', 'ficohsa', 'davivienda', 'banpais', 'tengo', 'occidente'];
+    if (LOGOS.includes(String(k || ''))) return String(k);
+    const n = String(nombre || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+    return (n.includes('tigo') && 'tigo') || (n.includes('atlantida') && 'atlantida') || ((/\bbac\b|credomatic/.test(n)) && 'bac') || (n.includes('ficohsa') && 'ficohsa') || (n.includes('davivienda') && 'davivienda') || (n.includes('banpais') && 'banpais') || (/\btengo\b/.test(n) && 'tengo') || (n.includes('occidente') && 'occidente') || 'custom';
+  }
   if (accion === 'guardar_medios_pago') { // Diana: SUS cuentas para que sus clientes le paguen; se muestran solo con su autorización
     const bloqueo = soloAlianza(); if (bloqueo) return bloqueo;
     const lista = [];
@@ -772,7 +883,7 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
       if (!nombre || !cuenta) return no(400, 'Cada medio lleva banco o billetera y número.');
       if (!/^[0-9 -]{4,40}$/.test(cuenta)) return no(400, 'El número de cuenta solo lleva números y guiones.');
       if (RE_IDENTIDAD.test(`${cuenta} ${titular} ${m.nota || ''}`)) return no(400, 'No escriba números de identidad: no se guardan.');
-      lista.push({ nombre, titular: titular || 'Publinexthn', cuenta, terceros: m.terceros === true, nota: txt(m.nota, 120) });
+      lista.push({ nombre, titular: titular || 'Publinexthn', cuenta, terceros: m.terceros === true, nota: txt(m.nota, 120), logoKey: logoBanco(m.logoKey, nombre) });
     }
     if (lista.length && b.autorizo !== true) return no(400, 'Marque la autorización para mostrar estas cuentas en sus fichas.');
     const ref = db.collection(C.ALZ).doc(actor.allianceId);
@@ -845,7 +956,7 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
   // Antes de publicar un sorteo ligado a compras, Sublicuentas revisa y aprueba las condiciones. El sorteo usa azar
   // criptográfico y deja huella (lista de boletos + número elegido) para auditarlo; no se repite.
   const reglasSorteo = M.reglasSorteo, boletosDe = M.boletosSorteo; // R221 · misma regla en la ficha pública (api/sorteos.js)
-  const vistaSorteo = (id, s, bol, completo) => ({ id, codigo: s.codigo, titulo: s.titulo, descripcion: s.descripcion || '', condiciones: s.condiciones || '', premio: s.premio || {}, fechaInicio: s.fechaInicio, fechaFin: s.fechaFin,
+  const vistaSorteo = (id, s, bol, completo) => ({ id, codigo: s.codigo, titulo: s.titulo, descripcion: s.descripcion || '', condiciones: s.condiciones || '', premio: SST.premio(s.premio || {}), ...SST.estilo(s), fechaInicio: s.fechaInicio, fechaFin: s.fechaFin, editado: s.editado || null,
     reglas: { ...reglasSorteo(s.reglas), montoMinimo: L(reglasSorteo(s.reglas).montoMinimoCentavos) }, estado: s.estado, aprobacion: s.aprobacion || null, totalBoletos: bol.length, participantes: new Set(bol.map((x) => x.clienteId)).size,
     ganador: s.ganador ? (completo ? s.ganador : { nombre: String(s.ganador.clienteNombre || '').split(' ')[0], codigo: s.ganador.codigo }) : null, auditoria: completo && s.auditoria ? s.auditoria : null, anulado: s.anulado || null });
 
@@ -853,31 +964,49 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
     // también lo crea o lo edita: lo suyo queda aprobado de una vez y puede editar aun publicado (no después de sortear).
     const titulo = txt(b.titulo, 100); if (!titulo) return no(400, 'Escriba el título.');
     const condiciones = txt(b.condiciones, 2000); if (condiciones.length < 30) return no(400, 'Escriba las condiciones completas (quién participa, cómo se gana boletos, fechas, premio y cómo se entrega).');
-    const premio = { nombre: txt((b.premio || {}).nombre, 100), descripcion: txt((b.premio || {}).descripcion, 300) }; if (!premio.nombre) return no(400, 'Escriba el premio.');
+    // R229 · premio de cualquier tipo (cuenta o perfil de cualquier plataforma, descuento %, descuento fijo, días extra, combo, personalizado)
+    const premio = SST.premio(b.premio || {}); if (!premio.nombre) return no(400, 'Escriba el premio.');
+    const tp = SST.TIPOS_PREMIO[premio.tipo]; if (tp.valor && !premio.valor) return no(400, `Escriba ${tp.valor.toLowerCase()} del premio.`);
+    if (tp.usaPlataforma && premio.tipo !== 'dias_extra' && !premio.plataforma) return no(400, 'Escriba la plataforma o cuenta del premio.');
+    let look = SST.estilo(b); // tema + emoji (si no vienen, se conservan los de antes)
     const fi = txt(b.fechaInicio, 10), ff = txt(b.fechaFin, 10);
     try { M.periodoCorte(fi); M.periodoCorte(ff); } catch (_) { return no(400, 'Fechas no válidas.'); }
     if (ff < fi) return no(400, 'La fecha final es anterior a la inicial.');
     let minimo = 0; try { minimo = b.montoMinimo ? centavos(b.montoMinimo, 'Monto mínimo') : 0; } catch (e) { return no(400, e.publico); }
-    const datos = { allianceId: actor.allianceId, titulo, descripcion: txt(b.descripcion, 600), condiciones, premio, fechaInicio: fi, fechaFin: ff, reglas: reglasSorteo({ ...(b.reglas || {}), montoMinimoCentavos: minimo }), actualizadoAt: ahora };
-    let ref, antes = null;
+    const datos = { allianceId: actor.allianceId, titulo, descripcion: txt(b.descripcion, 600), condiciones, premio, ...look, fechaInicio: fi, fechaFin: ff, reglas: reglasSorteo({ ...(b.reglas || {}), montoMinimoCentavos: minimo }), actualizadoAt: ahora };
+    let ref, antes = null, deFondo = false;
     if (b.id) {
       const doc = await leerPropio(db, C.SOR, b.id, actor); if (!doc) return no(404, 'No existe.');
-      if (esAlianza && !['borrador', 'rechazado'].includes(doc.data.estado)) return no(409, 'Un sorteo aprobado o publicado no se cambia: pídale el cambio a Sublicuentas o anúlelo.');
       if (['sorteado', 'anulado'].includes(doc.data.estado)) return no(409, 'Un sorteo realizado o anulado ya no se cambia.');
       ref = doc.ref; antes = doc.data;
+      look = SST.estilo({ tema: b.tema != null ? b.tema : antes.tema, emoji: b.emoji != null ? b.emoji : antes.emoji }); Object.assign(datos, look);
+      // R229 · Siempre editable. Título, descripción, tema y emoji se cambian sin más. Si cambian premio, condiciones,
+      // reglas o fechas, lo de Diana vuelve a revisión de Sublicuentas. Con boletos ya emitidos no se cambian reglas ni el inicio.
+      const pA = SST.premio(antes.premio || {});
+      deFondo = condiciones !== String(antes.condiciones || '') || fi !== antes.fechaInicio || ff !== antes.fechaFin
+        || JSON.stringify(datos.reglas) !== JSON.stringify(reglasSorteo(antes.reglas)) || ['tipo', 'valor', 'plataforma', 'nombre', 'descripcion'].some((k) => String(premio[k]) !== String(pA[k]));
+      if (antes.estado === 'activo' && deFondo && antes.fechaFin < hoy) return no(409, 'Ese sorteo ya terminó: solo se cambian título, emoji, tema o descripción. Realícelo o anúlelo.');
+      if (antes.estado === 'activo' && ff !== antes.fechaFin && ff < hoy) return no(400, 'La fecha final no puede quedar antes de hoy en un sorteo publicado.');
+      if (antes.estado === 'activo' && (fi !== antes.fechaInicio || JSON.stringify(datos.reglas) !== JSON.stringify(reglasSorteo(antes.reglas)))) {
+        const hay = boletosDe(antes, await leerCobros(actor.allianceId)).length;
+        if (hay) return no(409, `Ya hay ${hay} boleto${hay === 1 ? '' : 's'}: para ser justos no se cambian las reglas ni la fecha de inicio. Puede cambiar lo demás.`);
+      }
     } else ref = db.collection(C.SOR).doc();
     const alzRef = db.collection(C.ALZ).doc(actor.allianceId);
     const r = await db.runTransaction(async (tx) => {
       let codigo = antes && antes.codigo;
       if (!codigo) { const a = await tx.get(alzRef); const n = Number(((a.exists && a.data()) || {}).contadorSorteos || 0) + 1; codigo = `S${n}`; tx.set(alzRef, { contadorSorteos: n }, { merge: true }); }
-      // Diana: siempre vuelve a revisión. Sublicuentas: lo nuevo queda aprobado; si edita uno publicado, sigue publicado.
-      const estado = esAlianza ? 'borrador' : (antes && antes.estado === 'activo' ? 'activo' : 'aprobado');
-      const aprobacion = esAlianza ? null : { aprobado: true, nota: antes ? 'Editado por Sublicuentas' : 'Creado por Sublicuentas', por: actor.usuario, at: ahora };
-      const d = { ...datos, codigo, estado, aprobacion, ...(antes ? {} : { creadoAt: ahora, creadoPorTipo: actor.tipo }) };
+      // Diana: lo nuevo o un cambio de fondo va a revisión; un cambio de forma (título, tema, emoji, descripción) deja el estado igual.
+      // Sublicuentas: lo nuevo queda aprobado; si edita uno publicado, sigue publicado.
+      const soloForma = !!antes && !deFondo;
+      const estado = esAlianza ? (soloForma ? antes.estado : 'borrador') : (antes && antes.estado === 'activo' ? 'activo' : (antes && soloForma && antes.estado === 'borrador' ? 'borrador' : 'aprobado'));
+      const aprobacion = esAlianza ? (soloForma ? antes.aprobacion || null : null) : (soloForma && antes.estado === 'borrador' ? null : { aprobado: true, nota: antes ? 'Editado por Sublicuentas' : 'Creado por Sublicuentas', por: actor.usuario, at: ahora });
+      const d = { ...datos, codigo, estado, aprobacion, ...(antes ? { editado: { por: actor.tipo === 'alianza' ? 'Publinexthn' : 'Sublicuentas', at: ahora, deFondo } } : { creadoAt: ahora, creadoPorTipo: actor.tipo }) };
       tx.set(ref, d, { merge: true });
       auditar(tx, db, actor, { accion: 'guardar_sorteo', objetivo: `${C.SOR}/${ref.id}`, antes: antes ? { titulo: antes.titulo, estado: antes.estado, reglas: antes.reglas, fechaInicio: antes.fechaInicio, fechaFin: antes.fechaFin } : null, despues: { titulo, estado, reglas: datos.reglas, fechaInicio: fi, fechaFin: ff } }, ahora);
+      if (esAlianza && soloForma) return { id: ref.id, codigo, estado, soloForma: true };
       if (!esAlianza) { avisar(tx, db, { para: 'alianza', allianceId: actor.allianceId, tipo: 'sorteo_revision', ref: ref.id, texto: `🎟️ Sublicuentas ${antes ? 'editó' : 'creó'} el sorteo «${titulo}» para Publinexthn (${dmy(fi)} – ${dmy(ff)}).${estado === 'activo' ? ' Ya está publicado.' : ' Está listo para publicar.'}` }, ahora); return { id: ref.id, codigo, estado }; }
-      avisar(tx, db, { para: 'sublicuentas', allianceId: actor.allianceId, tipo: 'sorteo_revision', ref: ref.id, texto: `🎟️ Publinexthn pide revisar el sorteo «${titulo}» (${dmy(fi)} – ${dmy(ff)})\nPremio: ${premio.nombre}\nRevíselo en Finanzas › Alianzas › Sorteos antes de publicarlo.` }, ahora);
+      avisar(tx, db, { para: 'sublicuentas', allianceId: actor.allianceId, tipo: 'sorteo_revision', ref: ref.id, texto: `${look.emoji} Publinexthn pide revisar ${antes ? 'el cambio del' : 'el'} sorteo «${titulo}» (${dmy(fi)} – ${dmy(ff)})\nPremio: ${premio.nombre}${antes && antes.estado === 'activo' ? '\nEstaba publicado: queda oculto hasta que lo apruebe.' : ''}\nRevíselo en Finanzas › Alianzas › Sorteos antes de publicarlo.` }, ahora);
       return { id: ref.id, codigo, estado };
     });
     return ok(r);
@@ -1045,8 +1174,20 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
         }
       });
     }
-    await db.runTransaction(async (tx) => { tx.set(loteRef, { estado: 'revertido', revertido: { motivo, por: actor.usuario, at: ahora, serviciosQuitados: quitados, clientesInactivos: inactivos } }, { merge: true }); auditar(tx, db, actor, { allianceId: aid, accion: 'importar_revertir', objetivo: `${C.LOT}/${loteRef.id}`, motivo, despues: { serviciosQuitados: quitados, clientesInactivos: inactivos } }, ahora); });
+    await db.runTransaction(async (tx) => { tx.set(loteRef, { estado: 'revertido', revertido: { motivo, por: actor.usuario, at: ahora, serviciosQuitados: quitados, clientesInactivos: inactivos } }, { merge: true });
+      if ((ls.data() || {}).tipo === 'socia') tx.set(db.collection(C.ALZ).doc(aid), { sociaSync: { auto: false, pausadoAt: ahora, por: actor.usuario } }, { merge: true }); /* R229 · no se vuelve a pasar solo */ auditar(tx, db, actor, { allianceId: aid, accion: 'importar_revertir', objetivo: `${C.LOT}/${loteRef.id}`, motivo, despues: { serviciosQuitados: quitados, clientesInactivos: inactivos } }, ahora); });
     return ok({ serviciosQuitados: quitados, clientesInactivos: inactivos });
+  }
+
+  // ================================================================ R229 · traer a Publinexthn lo de Diana en Sublicuentas
+  if (accion === 'traer_socia_previa' || accion === 'traer_socia_confirmar') {
+    const bloqueo = soloSub(); if (bloqueo) return bloqueo;
+    const aid = alianzaDe(); if (!SOCIAS_ALIANZA[aid]) return no(400, 'Falta alianza.');
+    const p = await planSocia(db, aid);
+    if (accion === 'traer_socia_previa') return ok(resumenSocia(p));
+    if (!p.servicios && !p.actualizados) { await db.collection(C.ALZ).doc(aid).set({ sociaSync: { at: ahora, por: actor.usuario, auto: true } }, { merge: true }); return ok({ duplicado: true, clientesNuevos: 0, clientesExistentes: 0, servicios: 0, fichas: 0, actualizados: 0 }); }
+    if (b.loteId !== p.loteId) return no(409, 'Hubo cambios desde la vista previa. Vuelva a revisarla.');
+    return ok({ duplicado: false, loteId: p.loteId, ...(await aplicarSocia(db, aid, actor, ahora, p)) });
   }
 
   // ================================================================ R222 · ETAPA J — interruptor de la alianza
