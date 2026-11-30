@@ -243,6 +243,44 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
     cargos: (k.cargos || []).map((c) => ({ id: c.id, tipo: c.tipo, descripcion: c.descripcion, reparto: c.reparto, costo: L(c.costoCentavos) })), costosFijosDiana: L(k.cargosDianaCentavos || 0), cuposVacios: L(k.cargosCompartidosCentavos || 0),
     rechazados: k.rechazados.map((r) => ({ ...r, cobro: vistaCobro(r.id, cobros.find((x) => x.id === r.id) || {}) })) });
 
+  // R223 · Costo POR CUENTA (Sublicuentas lo registra para cada cuenta que sube Diana). Llave = huella de plataforma + correo:
+  // el correo no se guarda en la tabla de costos ni en la bitácora. Una venta/renovación toma primero el costo de SU cuenta y, si no hay, el de la plataforma.
+  const platKey = (x) => M.plataformaDeHoja(x || '').clave;
+  const huellaCuenta = (plat, correo) => require('crypto').createHash('sha256').update(`${claveP(plat)}|${String(correo || '').trim().toLowerCase()}`).digest('hex').slice(0, 24);
+  const enmascarar = (c) => { const [u, d] = String(c || '').split('@'); return d ? `${u.slice(0, 2)}•••@${d}` : (c ? '••' + String(c).slice(-4) : ''); };
+  const cuentaDelCliente = (cliData, plataforma) => { const sv = (cliData.servicios || []).filter((x) => x.correo); const k = claveP(plataforma);
+    return sv.find((x) => claveP(x.plataformaNombre || x.plataforma) === k) || (sv.filter((x) => platKey(x.plataformaNombre || x.plataforma) === platKey(plataforma)).length === 1 ? sv.find((x) => platKey(x.plataformaNombre || x.plataforma) === platKey(plataforma)) : null); };
+
+  if (accion === 'listar_cuentas') { // Sublicuentas: las cuentas que tiene Diana (de lo que subió o se le entregó), con su costo
+    const bloqueo = soloSub(); if (bloqueo) return bloqueo;
+    const allianceId = alianzaDe(); if (!ALZ.MARCAS[allianceId]) return no(400, 'Falta alianza.');
+    const [cs, as] = await Promise.all([db.collection(C.CLI).where('allianceId', '==', allianceId).get(), db.collection(C.ALZ).doc(allianceId).get()]);
+    const tabla = ((as.exists && as.data()) || {}).costos || {}, porCuenta = ((as.exists && as.data()) || {}).costosCuenta || {};
+    const mapa = new Map();
+    for (const d of cs.docs) { const c = d.data() || {}; if (c.allianceId !== allianceId || c.estado === 'inactivo') continue;
+      for (const x of c.servicios || []) { if (!x.correo) continue; const plat = x.plataformaNombre || x.plataforma, id = huellaCuenta(plat, x.correo);
+        if (!mapa.has(id)) mapa.set(id, { id, plataforma: plat, correo: x.correo, clientes: [] });
+        mapa.get(id).clientes.push({ codigo: c.codigo, nombre: c.nombre, vence: x.fechaRenovacion || '' }); } }
+    const cuentas = [...mapa.values()].map((x) => { const pc = porCuenta[x.id], pt = tabla[claveP(x.plataforma)];
+      return { ...x, costo: pc ? L(pc.costoCentavos) : null, costoValor: pc ? pc.costoCentavos / 100 : null, costoPlataforma: pt ? L(pt.costoCentavos) : null }; })
+      .sort((a, c) => String(a.plataforma).localeCompare(String(c.plataforma)) || String(a.correo).localeCompare(String(c.correo)));
+    return ok({ cuentas, sinCosto: cuentas.filter((x) => !x.costo).length });
+  }
+
+  if (accion === 'fijar_costo_cuenta') {
+    const bloqueo = soloSub(); if (bloqueo) return bloqueo;
+    const allianceId = alianzaDe(); const plat = txt(b.plataforma, 60), correo = txt(b.correo, 120);
+    if (!ALZ.MARCAS[allianceId] || !claveP(plat) || !correo) return no(400, 'Falta alianza, plataforma o cuenta.');
+    let c; try { c = centavos(b.costo, 'Costo'); } catch (e) { return no(400, e.publico); }
+    const id = huellaCuenta(plat, correo), ref = db.collection(C.ALZ).doc(allianceId);
+    await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref); const actual = ((snap.exists && snap.data()) || {}).costosCuenta || {};
+      tx.set(ref, { costosCuenta: { ...actual, [id]: { costoCentavos: c, plataforma: plat, cuenta: enmascarar(correo), por: actor.usuario, at: ahora } } }, { merge: true });
+      auditar(tx, db, actor, { allianceId, accion: 'fijar_costo_cuenta', objetivo: `${C.ALZ}/${allianceId}`, antes: actual[id] ? { costoCentavos: actual[id].costoCentavos } : null, despues: { plataforma: plat, cuenta: enmascarar(correo), costoCentavos: c } }, ahora);
+    });
+    return ok({ id, costo: L(c) });
+  }
+
   if (accion === 'fijar_costo_plataforma') { // Sublicuentas: costo por cupo/mes de cada plataforma (editable, con historial en bitácora)
     const bloqueo = soloSub(); if (bloqueo) return bloqueo;
     const allianceId = alianzaDe(); const k = claveP(b.plataforma);
@@ -336,10 +374,12 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
       const op = await tx.get(opRef); if (op.exists) return { duplicado: true, ...(op.data() || {}) };
       const alz = await tx.get(alzRef); const tabla = (((alz.exists && alz.data()) || {}).costos) || {};
       // Combo: costo = suma de los costos de sus servicios; solo «verificado» si todos tienen costo.
-      const cst = combo ? (combo.items.every((p) => tabla[claveP(p)]) ? { costoCentavos: combo.items.reduce((a2, p) => a2 + tabla[claveP(p)].costoCentavos, 0) } : null) : tabla[claveP(plataforma)];
+      const porCuenta = (((alz.exists && alz.data()) || {}).costosCuenta) || {};
+      const cuentaCli = combo ? null : cuentaDelCliente(cli.data, plataforma), cCta = cuentaCli ? porCuenta[huellaCuenta(cuentaCli.plataformaNombre || cuentaCli.plataforma, cuentaCli.correo)] : null; // R223
+      const cst = combo ? (combo.items.every((p) => tabla[claveP(p)]) ? { costoCentavos: combo.items.reduce((a2, p) => a2 + tabla[claveP(p)].costoCentavos, 0) } : null) : (cCta || tabla[claveP(plataforma)]);
       const ref = db.collection(C.COB).doc();
       const datos = { allianceId: actor.allianceId, clienteId: cli.id, clienteCodigo: cli.data.codigo, clienteNombre: cli.data.nombre, plataforma, tipo, vence, canal, comboId: combo ? combo.id : null, pedidoId: pedido ? pedido.id : null, origen: esAlianza ? 'alianza' : 'sublicuentas', cuentaRef: txt(b.cuentaRef, 120), ingresoCentavos: precio,
-        costoCentavos: cst ? cst.costoCentavos : null, costoVerificado: !!cst, costoOrigen: cst ? (combo ? 'combo' : 'tabla') : 'pendiente', cobroConfirmado: cobrado, fechaCobro: fecha, periodoId: fecha ? M.periodoCorte(fecha).id : null,
+        costoCentavos: cst ? cst.costoCentavos : null, costoVerificado: !!cst, costoOrigen: cst ? (combo ? 'combo' : cCta ? 'cuenta' : 'tabla') : 'pendiente', cobroConfirmado: cobrado, fechaCobro: fecha, periodoId: fecha ? M.periodoCorte(fecha).id : null,
         corteId: null, creadoAt: ahora, creadoPor: actor.usuario };
       tx.set(ref, datos); tx.set(opRef, { cobroId: ref.id, accion: 'registrar_cobro', at: ahora });
       if (vence && Array.isArray(cli.data.servicios)) { // la ficha del cliente muestra la nueva fecha (misma URL)
@@ -908,21 +948,32 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
     const h = new Set(cl.flatMap((c) => (c.servicios || []).map((s) => s.claveImport).filter(Boolean)));
     return { cl, claves: { has: (k) => h.has(huellaImport(k)) } }; // se guarda solo la huella (la clave lleva el correo de la cuenta)
   };
+  // R223 · formato por plataforma (una hoja por cuenta). La vista previa NUNCA devuelve claves ni correos completos.
+  const hojasOk = (h) => Array.isArray(h) && h.length >= 1 && h.length <= 40 && h.reduce((n, x) => n + ((x && Array.isArray(x.filas)) ? x.filas.length : 1e9), 0) <= 3000
+    && h.every((x) => x && typeof x.nombre === 'string' && x.nombre.length <= 60 && x.filas.every((r) => Array.isArray(r) && r.length <= 40));
+  const calcularPrevia = (aid, ex) => (b.hojas ? M.previaPlataformas(b.hojas, { allianceId: aid, existentes: ex.claves, hoy: M.hoyHN() }) : M.previaImportacion(b.filas, { allianceId: aid, existentes: ex.claves }));
+  const entradaOk = () => (b.hojas ? hojasOk(b.hojas) : filasOk(b.filas));
   const resumenPrevia = (p) => ({ personas: p.personas.length, servicios: p.servicios.length, omitidas: p.omitidas || 0, errores: p.errores || 0, listo: !!p.listo, loteId: p.loteId || null,
-    avisos: (p.avisos || []).filter((x) => !/^Sin costo real/.test(x.texto)).slice(0, 200), /* el costo lo pone Sublicuentas: lo importado no se liquida */ muestra: p.servicios.slice(0, 20).map((s) => ({ fila: s.fila, cliente: (p.personas.find((x) => x.clave === s.persona) || {}).nombre, servicio: s.servicio, precio: s.precioCentavos == null ? null : L(s.precioCentavos), vence: s.vence, cuenta: refCuenta(s.cuenta) })) });
+    libres: (p.libres || []).length, conAcceso: p.servicios.filter((x) => x.correo || x.claveAcceso).length,
+    cruzados: (p.cruzados || []).slice(0, 100).map((x) => ({ nombre: x.nombre, plataformas: x.plataformas })),
+    avisos: (p.avisos || []).filter((x) => !/^Sin costo real/.test(x.texto)).slice(0, 300), /* el costo lo pone Sublicuentas: lo importado no se liquida */
+    muestra: p.servicios.slice(0, 30).map((s) => ({ hoja: s.hoja || '', fila: s.fila, cliente: (p.personas.find((x) => x.clave === s.persona) || {}).nombre, servicio: s.servicio, precio: s.precioCentavos == null ? null : L(s.precioCentavos), vence: s.vence, dia: s.diaPago || null, cuenta: refCuenta(s.cuenta || s.correo), conClave: !!s.claveAcceso })) });
+  const servicioImportado = (s, p, nombreCliente, ahora) => (s.claveAcceso !== undefined || s.correo !== undefined
+    ? { compraId: `imp-${p.loteId}-${(s.hoja || '').replace(/[^A-Za-z0-9]/g, '').slice(0, 12)}-${s.fila}`, plataforma: s.plataforma || canonPlat(s.servicio) || s.servicio, plataformaNombre: s.servicio, fechaRenovacion: s.vence ? dmy(s.vence) : '', fechaInicio: s.inicio || '', diaPago: s.diaPago != null ? s.diaPago : (s.vence ? Number(String(s.vence).slice(8, 10)) : null), correo: s.correo || '', clave: s.claveAcceso || '', perfil: s.perfil || '', nombrePerfil: s.perfil || nombreCliente, pinPerfil: s.pin || '', dispositivo: s.dispositivo || '', cuentaRef: refCuenta(s.correo), diaPagoProveedor: s.diaPagoProveedor != null ? s.diaPagoProveedor : null, notas: s.notas || '', precioReferenciaCentavos: s.precioCentavos == null ? null : s.precioCentavos, loteId: p.loteId, claveImport: huellaImport(s.clave), importadoAt: ahora }
+    : { compraId: `imp-${p.loteId}-${s.fila}`, plataforma: canonPlat(s.servicio) || s.servicio, plataformaNombre: s.servicio, fechaRenovacion: s.vence ? dmy(s.vence) : '', cuentaRef: refCuenta(s.cuenta), perfil: s.perfil || '', precioReferenciaCentavos: s.precioCentavos, loteId: p.loteId, claveImport: huellaImport(s.clave), importadoAt: ahora });
 
   if (accion === 'importar_previa') {
     const aid = alianzaDe(); if (!ALZ.MARCAS[aid]) return no(400, 'Falta alianza.'); // R223 · Diana o Sublicuentas (por ella)
-    if (!filasOk(b.filas)) return no(400, 'Archivo no válido o muy grande (máximo 2,000 filas).');
+    if (!entradaOk()) return no(400, 'Archivo no válido o muy grande (máximo 40 hojas y 3,000 filas).');
     const ex = await existentesImport(aid);
-    return ok(resumenPrevia(M.previaImportacion(b.filas, { allianceId: aid, existentes: ex.claves })));
+    return ok(resumenPrevia(calcularPrevia(aid, ex)));
   }
 
   if (accion === 'importar_confirmar') {
     const aid = alianzaDe(); if (!ALZ.MARCAS[aid]) return no(400, 'Falta alianza.'); // R223 · Diana o Sublicuentas (por ella)
-    if (!filasOk(b.filas)) return no(400, 'Archivo no válido.');
+    if (!entradaOk()) return no(400, 'Archivo no válido.');
     const ex = await existentesImport(aid);
-    const p = M.previaImportacion(b.filas, { allianceId: aid, existentes: ex.claves });
+    const p = calcularPrevia(aid, ex);
     const loteRef = db.collection(C.LOT).doc(`${aid}_${idSeguro(b.loteId) || 'x'}`);
     const previo = await loteRef.get();
     if (previo.exists) return ok({ duplicado: true, ...(previo.data() || {}).resumen });
@@ -931,7 +982,7 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
     const norm = (s) => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
     const porNombre = new Map(ex.cl.map((c) => [norm(c.nombre), c]));
     const alzRef = db.collection(C.ALZ).doc(aid);
-    let creados = 0, reutilizados = 0;
+    let creados = 0, reutilizados = 0, fichas = 0;
     const plan = p.personas.map((per) => ({ per, existente: porNombre.get(norm(per.nombre)) || null, servicios: p.servicios.filter((s) => s.persona === per.clave) }));
     for (let i = 0; i < plan.length; i += 150) { // por tandas (límite de escrituras por transacción)
       const tanda = plan.slice(i, i + 150);
@@ -939,14 +990,19 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
         const a = await tx.get(alzRef); let n = Number(((a.exists && a.data()) || {}).contadorClientes || 0);
         const prefijo = (ALZ.MARCAS[aid] || {}).prefijo || 'ALZ';
         for (const x of tanda) {
-          const svs = x.servicios.map((s) => ({ compraId: `imp-${p.loteId}-${s.fila}`, plataforma: canonPlat(s.servicio) || s.servicio, plataformaNombre: s.servicio, fechaRenovacion: s.vence ? dmy(s.vence) : '', cuentaRef: refCuenta(s.cuenta), perfil: s.perfil || '', precioReferenciaCentavos: s.precioCentavos, loteId: p.loteId, claveImport: huellaImport(s.clave), importadoAt: ahora }));
-          if (x.existente) { tx.set(x.existente.ref, { servicios: [...(x.existente.servicios || []), ...svs], actualizadoAt: ahora }, { merge: true }); reutilizados++; }
-          else { n += 1; tx.set(db.collection(C.CLI).doc(), { codigo: `${prefijo}-${String(n).padStart(4, '0')}`, codigoAnterior: x.per.codigo || '', allianceId: aid, nombre: x.per.nombre, telefono: '', notas: '', estado: 'activo', servicios: svs, creadoAt: ahora, creadoPor: actor.usuario, creadoPorLote: p.loteId }); creados++; }
+          const svs = x.servicios.map((s) => servicioImportado(s, p, x.existente ? x.existente.nombre : x.per.nombre, ahora));
+          // R223 · si trae acceso, el cliente queda con su ficha lista (mismo enlace que usa «Entregar servicio»).
+          const conAcceso = svs.some((v) => v.correo || v.clave);
+          const ref = x.existente ? x.existente.ref : db.collection(C.CLI).doc();
+          let token = x.existente ? x.existente.tokenAcceso || '' : '';
+          if (conAcceso && !token) { token = require('crypto').randomBytes(16).toString('base64url'); tx.set(db.collection('enlaces').doc(token), { tipo: 'beneficiario', beneficiarioKey: 'titular', coleccion: C.CLI, allianceId: aid, clienteId: ref.id, activo: true, creadoAt: ahora, creadoPorLote: p.loteId }); fichas++; }
+          if (x.existente) { tx.set(ref, { servicios: [...(x.existente.servicios || []), ...svs], ...(token ? { tokenAcceso: token } : {}), estado: 'activo', actualizadoAt: ahora }, { merge: true }); reutilizados++; }
+          else { n += 1; tx.set(ref, { codigo: `${prefijo}-${String(n).padStart(4, '0')}`, codigoAnterior: x.per.codigo || '', allianceId: aid, nombre: x.per.nombre, telefono: '', notas: '', estado: 'activo', servicios: svs, ...(token ? { tokenAcceso: token } : {}), creadoAt: ahora, creadoPor: actor.usuario, creadoPorLote: p.loteId }); creados++; }
         }
         tx.set(alzRef, { contadorClientes: n }, { merge: true });
       });
     }
-    const resumen = { clientesNuevos: creados, clientesExistentes: reutilizados, servicios: p.servicios.length, omitidas: p.omitidas || 0 };
+    const resumen = { clientesNuevos: creados, clientesExistentes: reutilizados, servicios: p.servicios.length, omitidas: p.omitidas || 0, fichas, libres: (p.libres || []).length, cruzados: (p.cruzados || []).length }; // sin correos ni claves
     await db.runTransaction(async (tx) => { tx.set(loteRef, { allianceId: aid, loteId: p.loteId, estado: 'aplicado', resumen, creadoAt: ahora, creadoPor: actor.usuario }); auditar(tx, db, actor, { allianceId: aid, accion: 'importar_confirmar', objetivo: loteRef.path || `${C.LOT}/${loteRef.id}`, despues: resumen }, ahora); });
     return ok({ duplicado: false, loteId: p.loteId, ...resumen });
   }
@@ -975,7 +1031,7 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
           const quedan = (c.servicios || []).filter((s) => s.loteId !== lote); quitados += (c.servicios || []).length - quedan.length;
           const sinUso = c.creadoPorLote === lote && !quedan.length && !cobros.some((x) => x.clienteId === c.id);
           tx.set(c.ref, { servicios: quedan, ...(sinUso ? { estado: 'inactivo', notas: `Importación revertida: ${motivo}`.slice(0, 500) } : {}), actualizadoAt: ahora }, { merge: true });
-          if (sinUso) inactivos++;
+          if (sinUso) { inactivos++; if (c.tokenAcceso) tx.set(db.collection('enlaces').doc(c.tokenAcceso), { activo: false, desactivadoAt: ahora, motivo: 'importacion_revertida' }, { merge: true }); }
         }
       });
     }

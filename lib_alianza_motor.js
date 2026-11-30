@@ -224,7 +224,7 @@ function claveLote(accion, ids, allianceId = "publinexthn") {
 function confirmarCobrosLote(confirmados, ids) { const ya = new Set(confirmados || []), nuevos = []; for (const id of new Set(ids || [])) if (!ya.has(id)) nuevos.push(id); return { nuevos, repetidos: (ids || []).length - nuevos.length }; }
 
 // ---------------------------------------------------------------------------------------------- importación del Excel de Diana
-const COLS = { codigo: ["codigo cliente", "id externo", "codigo"], cliente: ["nombre cliente", "cliente"], servicio: ["servicio"], precio: ["precio venta hnl", "precio venta l", "precio"], cuenta: ["correo cuenta administrada", "cuenta id", "cuenta"], perfil: ["perfil o cupo", "perfil"], inicio: ["fecha inicio aaaa-mm-dd", "fecha inicio"], vence: ["fecha vencimiento aaaa-mm-dd", "fecha vencimiento"], tipoCosto: ["tipo costo"], costo: ["costo real hnl", "costo atribuido l", "costo"], costoDesde: ["periodo costo inicio"], costoHasta: ["periodo costo fin"], estadoCobro: ["estado cobro", "estado pago"], cuentaFija: ["cuenta fija id"], proveedor: ["proveedor / referencia", "proveedor"], obs: ["observaciones", "notas"], telefono: ["telefono", "teléfono", "celular", "whatsapp"], clave: ["contrasena", "contraseña", "password", "clave", "pin"] };
+const COLS = { codigo: ["codigo cliente", "id externo", "codigo"], cliente: ["nombre cliente", "cliente"], servicio: ["servicio"], precio: ["precio venta hnl", "precio venta l", "precio"], cuenta: ["correo cuenta administrada", "cuenta id", "cuenta", "correo"], claveCuenta: ["clave cuenta", "clave de la cuenta", "contrasena cuenta"], pin: ["pin", "pin perfil"], dispositivo: ["dispositivo (celular o tv)", "dispositivo"], perfil: ["perfil o cupo", "perfil"], inicio: ["fecha inicio aaaa-mm-dd", "fecha inicio"], vence: ["fecha renovacion aaaa-mm-dd", "fecha renovacion", "fecha vencimiento aaaa-mm-dd", "fecha vencimiento"], tipoCosto: ["tipo costo"], costo: ["costo real hnl", "costo atribuido l", "costo"], costoDesde: ["periodo costo inicio"], costoHasta: ["periodo costo fin"], estadoCobro: ["estado cobro", "estado pago"], cuentaFija: ["cuenta fija id"], proveedor: ["proveedor / referencia", "proveedor"], obs: ["observaciones", "notas"], telefono: ["telefono", "teléfono", "celular", "whatsapp"], clave: ["contrasena", "contraseña", "password", "clave"] };
 const sinAcentos = (s) => String(s == null ? "" : s).normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/\s+/g, " ").trim();
 function mapearEncabezados(encabezados) {
   const idx = {};
@@ -240,7 +240,7 @@ function previaImportacion(filas, { allianceId = "publinexthn", existentes = new
   if (!Array.isArray(filas) || filas.length < 2) return { personas: [], servicios: [], avisos: [{ fila: 0, nivel: "error", texto: "El archivo no trae filas de datos." }], omitidas: 0 };
   const idx = mapearEncabezados(filas[0]), avisos = [], personas = new Map(), servicios = [], vistos = new Set();
   if (idx.telefono != null) avisos.push({ fila: 1, nivel: "aviso", texto: "La columna de teléfono se IGNORA: no se importan teléfonos." });
-  if (idx.clave != null) avisos.push({ fila: 1, nivel: "aviso", texto: "La columna de contraseñas/claves se IGNORA: se transfieren por un medio seguro aparte." });
+  if (idx.claveCuenta == null && idx.clave != null) idx.claveCuenta = idx.clave; // R223 · la clave de la cuenta va a la ficha del cliente (nunca a la vista previa ni a la bitácora)
   for (const c of ["cliente", "servicio", "precio", "vence"]) if (idx[c] == null) avisos.push({ fila: 1, nivel: "error", texto: `Falta la columna «${c}».` });
   let omitidas = 0;
   filas.slice(1).forEach((f, i) => {
@@ -254,7 +254,8 @@ function previaImportacion(filas, { allianceId = "publinexthn", existentes = new
     if (txt("costo")) { try { costo = aCentavos(v("costo")); } catch (_) { avisos.push({ fila: n, nivel: "error", texto: `Costo no válido: «${txt("costo")}».` }); } }
     else avisos.push({ fila: n, nivel: "aviso", texto: "Sin costo real: quedará «costo por verificar» (no se liquida hasta conciliarlo)." });
     if (/usd|\$|eur/i.test(`${txt("precio")} ${txt("costo")}`)) avisos.push({ fila: n, nivel: "aviso", texto: "Moneda distinta de lempiras: indique el tipo de cambio." });
-    const fecha = (c) => { const x = v(c); if (x instanceof Date) return x.toISOString().slice(0, 10); const s = String(x == null ? "" : x).trim(); return s; };
+    const fecha = (c) => { const x = v(c); if (x instanceof Date) return x.toISOString().slice(0, 10); const s = String(x == null ? "" : x).trim();
+      const m = /^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{4})$/.exec(s); return m ? `${m[3]}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}` : s.slice(0, 10); }; // R223 · también 20/12/2026
     const inicio = fecha("inicio"), vence = fecha("vence");
     if (vence && !ymdValida(vence)) avisos.push({ fila: n, nivel: "error", texto: `Vencimiento no válido: «${vence}» (use AAAA-MM-DD).` });
     if (inicio && !ymdValida(inicio)) avisos.push({ fila: n, nivel: "error", texto: `Inicio no válido: «${inicio}».` });
@@ -264,13 +265,103 @@ function previaImportacion(filas, { allianceId = "publinexthn", existentes = new
     const codigo = txt("codigo"), claveP = codigo ? `c:${sinAcentos(codigo)}` : `n:${sinAcentos(nombre)}`;
     if (!personas.has(claveP)) personas.set(claveP, { clave: claveP, codigo, nombre, allianceId, servicios: 0, filas: [] });
     const p = personas.get(claveP); p.servicios++; p.filas.push(n);
-    const claveS = [claveP, sinAcentos(servicio), sinAcentos(cuenta), vence].join("|");
+    const claveS = [claveP, sinAcentos(servicio), sinAcentos(cuenta), idx.claveCuenta != null ? "" : vence].join("|"); // R223 · con claves: no se duplica aunque cambie la fecha
     if (vistos.has(claveS) || existentes.has(claveS)) { avisos.push({ fila: n, nivel: "error", texto: "Duplicado: mismo cliente, servicio, cuenta y vencimiento." }); return; }
     vistos.add(claveS);
-    servicios.push({ fila: n, clave: claveS, persona: claveP, servicio, precioCentavos: precio, costoCentavos: costo, costoVerificado: false, cuenta, perfil: txt("perfil"), inicio, vence, tipoCosto: txt("tipoCosto"), costoDesde: fecha("costoDesde"), costoHasta: fecha("costoHasta"), cuentaFijaId: txt("cuentaFija"), proveedor: txt("proveedor"), estadoCobro: "PENDIENTE", allianceId });
+    const plat = plataformaDeHoja(servicio), dRaw = sinAcentos(txt("dispositivo")), dispositivo = /^(tv|tele|smart|roku)/.test(dRaw) ? "tv" : /^(cel|movil|telefono|tablet|iphone|android|pc|lap|compu)/.test(dRaw) ? "cel" : "";
+    const claveAcceso = idx.claveCuenta != null ? txt("claveCuenta").slice(0, 120) : undefined;
+    if (claveAcceso !== undefined) {
+      if (!plat.conocida) avisos.push({ fila: n, nivel: "aviso", texto: `No reconozco el servicio «${servicio}»: se guarda con ese nombre.` });
+      if (!cuenta && !claveAcceso) avisos.push({ fila: n, nivel: "aviso", texto: `${nombre}: sin correo ni clave; su ficha no mostrará acceso.` });
+      if (/mala|vencid|cambiar|no sirve/i.test(claveAcceso)) avisos.push({ fila: n, nivel: "aviso", texto: `${nombre}: la clave parece marcada como mala; corríjala después.` });
+      if (PERFILES_CON_DISPOSITIVO.has(plat.clave) && !dispositivo && (cuenta || claveAcceso)) avisos.push({ fila: n, nivel: "aviso", texto: `${nombre} (${servicio}): falta «Dispositivo» (Celular o TV); la ficha lo dejará pendiente y no mostrará el acceso.` });
+    }
+    servicios.push({ fila: n, clave: claveS, persona: claveP, servicio, plataforma: plat.clave, precioCentavos: precio, costoCentavos: costo, costoVerificado: false, cuenta, correo: claveAcceso !== undefined ? cuenta : undefined, claveAcceso, pin: txt("pin").slice(0, 12), dispositivo, perfil: txt("perfil"), inicio, vence, notas: txt("obs").slice(0, 200), tipoCosto: txt("tipoCosto"), costoDesde: fecha("costoDesde"), costoHasta: fecha("costoHasta"), cuentaFijaId: txt("cuentaFija"), proveedor: txt("proveedor"), estadoCobro: "PENDIENTE", allianceId });
   });
   const errores = avisos.filter((a) => a.nivel === "error").length;
-  return { personas: [...personas.values()], servicios, avisos, omitidas, errores, listo: errores === 0 && servicios.length > 0, loteId: servicios.length ? claveLote("importar", servicios.map((s) => s.clave), allianceId) : "" };
+  const cruzados = [...personas.values()].filter((p) => p.servicios > 1).map((p) => ({ nombre: p.nombre, plataformas: servicios.filter((s) => s.persona === p.clave).map((s) => s.servicio) }));
+  return { personas: [...personas.values()], servicios, avisos, omitidas, errores, cruzados, listo: errores === 0 && servicios.length > 0, loteId: servicios.length ? claveLote("importar", servicios.map((s) => s.clave), allianceId) : "" };
+}
+
+// ---------------------------------------------------------------------------------------------- R223 · Excel de Diana por plataforma
+// Un libro con UNA HOJA POR PLATAFORMA (Netflix VIP, Disney Premium, HBO Max…), cada fila una cuenta/perfil:
+//   Nombre cliente | Correo | Clave | Lo que paga | Día que paga | Perfil | PIN | Dispositivo | Día pago proveedor | Notas
+// «Libre» en el nombre = cupo libre (no es cliente). El mismo nombre en varias hojas = UNA persona con varios servicios (combo cruzado).
+// La clave viaja solo para guardarse en la ficha del cliente: nunca sale en la vista previa, en la bitácora ni en el lote.
+const PLAT_HOJA = [
+  [/netflix.*(vip|completa|privad)|vip.*netflix/, "vipnetflix", "Netflix VIP"], [/netflix/, "netflix", "Netflix"],
+  [/disney.*(est[aá]ndar|standard|basic)/, "disneys", "Disney+ Estándar"], [/disney/, "disneyp", "Disney+ Premium"],
+  [/hbo|^max\b|\bmax$/, "hbomax", "HBO Max"], // «HBO Max Standard / Platinum»: misma política de ficha; el nombre completo queda para los costos [/prime|amazon/, "primevideo", "Prime Video"], [/spotify/, "spotify", "Spotify"],
+  [/crunchy/, "crunchyroll", "Crunchyroll"], [/paramount/, "paramount", "Paramount+"], [/\bvix\b/, "vix", "ViX"],
+  [/youtube/, "youtube", "YouTube Premium"], [/canva/, "canva", "Canva"], [/iptv/, "iptv", "IPTV"], [/deezer/, "deezer", "Deezer"],
+  [/viki|rakuten/, "viki", "Viki Rakuten"], [/oleada/, "oleadatv", "Oleada TV"], [/gemini/, "gemini", "Gemini Pro"], [/universal/, "universal", "Universal+"],
+];
+function plataformaDeHoja(nombre) {
+  const k = sinAcentos(nombre);
+  for (const [re, clave, etiqueta] of PLAT_HOJA) if (re.test(k)) return { clave, etiqueta, conocida: true };
+  return { clave: k.replace(/[^a-z0-9]/g, "") || "otra", etiqueta: String(nombre || "").trim() || "Otra", conocida: false };
+}
+const PERFILES_CON_DISPOSITIVO = new Set(["netflix", "disneyp", "disneys", "hbomax", "primevideo", "vix", "universal"]);
+const COLS_PLAT = { cliente: ["nombre cliente", "cliente", "nombre"], correo: ["correo", "correo cuenta", "email", "usuario"], clave: ["clave", "contrasena", "contraseña", "password"],
+  paga: ["lo que paga", "precio", "paga", "monto", "lo que paga l"], dia: ["dia que paga", "fecha que paga", "fecha que el cliente paga", "dia de pago", "fecha de pago", "vence", "fecha vencimiento"],
+  perfil: ["perfil", "perfil o cupo", "cupo"], pin: ["pin"], dispositivo: ["dispositivo", "dispositivo (celular o tv)"], proveedor: ["dia pago proveedor", "pago al proveedor", "pago proveedor"], notas: ["notas", "observaciones"],
+  telefono: ["telefono", "celular", "whatsapp"] };
+/** Próxima fecha (AAAA-MM-DD) en que cae ese día del mes, contando desde hoy; si el mes es más corto, el último día. */
+function proximaFechaDia(dia, hoy) {
+  const [y, m, d] = hoy.split("-").map(Number); const en = (yy, mm) => `${yy}-${String(mm).padStart(2, "0")}-${String(Math.min(dia, ultimoDiaMes(yy, mm))).padStart(2, "0")}`;
+  if (Math.min(dia, ultimoDiaMes(y, m)) >= d) return en(y, m);
+  return m === 12 ? en(y + 1, 1) : en(y, m + 1);
+}
+function fechaDePago(valor, hoy) {
+  const s = String(valor == null ? "" : valor).trim();
+  if (/^\d{1,2}$/.test(s)) { const n = Number(s); return n >= 1 && n <= 31 ? { ymd: proximaFechaDia(n, hoy), dia: n } : null; }
+  if (ymdValida(s.slice(0, 10))) return { ymd: s.slice(0, 10), dia: Number(s.slice(8, 10)) };
+  const m = /^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{4})$/.exec(s);
+  if (m) { const ymd = `${m[3]}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}`; if (ymdValida(ymd)) return { ymd, dia: Number(m[1]) }; }
+  return null;
+}
+function previaPlataformas(hojas, { allianceId = "publinexthn", existentes = new Set(), hoy = hoyHN() } = {}) {
+  const avisos = [], personas = new Map(), servicios = [], vistos = new Set(), libres = [];
+  let omitidas = 0;
+  if (!Array.isArray(hojas) || !hojas.length) return { personas: [], servicios: [], avisos: [{ hoja: "", fila: 0, nivel: "error", texto: "El archivo no trae hojas." }], omitidas: 0, errores: 1, libres: [], listo: false, loteId: "" };
+  for (const h of hojas) {
+    const filas = Array.isArray(h && h.filas) ? h.filas : [], nombreHoja = String((h && h.nombre) || "").trim();
+    if (/^(instrucciones|leame|léame|como llenar)/i.test(nombreHoja)) continue;
+    // El encabezado es la primera fila que trae «cliente» y «correo» o «clave» (el título de arriba se salta).
+    const iEnc = filas.findIndex((f) => { const k = (f || []).map(sinAcentos); return k.some((x) => COLS_PLAT.cliente.includes(x)) && k.some((x) => COLS_PLAT.correo.includes(x) || COLS_PLAT.clave.includes(x)); });
+    if (iEnc < 0) { if (filas.some((f) => (f || []).some((c) => String(c).trim()))) avisos.push({ hoja: nombreHoja, fila: 0, nivel: "aviso", texto: "Hoja sin encabezado «Nombre cliente / Correo / Clave»: se omite." }); continue; }
+    const idx = {}; filas[iEnc].forEach((x, i) => { const k = sinAcentos(x); for (const [campo, alias] of Object.entries(COLS_PLAT)) if (idx[campo] == null && alias.includes(k)) idx[campo] = i; });
+    const plat = plataformaDeHoja(nombreHoja);
+    if (!plat.conocida) avisos.push({ hoja: nombreHoja, fila: 0, nivel: "aviso", texto: `No reconozco la plataforma «${nombreHoja}»: se guarda con ese nombre.` });
+    if (idx.telefono != null) avisos.push({ hoja: nombreHoja, fila: iEnc + 1, nivel: "aviso", texto: "La columna de teléfono se IGNORA: no se importan teléfonos." });
+    if (idx.dia == null) avisos.push({ hoja: nombreHoja, fila: iEnc + 1, nivel: "error", texto: "Falta la columna «Día que paga»." });
+    filas.slice(iEnc + 1).forEach((f, j) => {
+      const n = iEnc + j + 2, v = (c) => (idx[c] == null ? "" : String(f[idx[c]] == null ? "" : f[idx[c]]).trim());
+      if (!f || f.every((x) => x == null || String(x).trim() === "")) return;
+      const nombre = v("cliente"), correo = v("correo"), clave = v("clave");
+      if (/ejemplo|demostraci|ilustrativ/i.test(`${nombre} ${v("notas")}`)) { omitidas++; return; }
+      if (!nombre || /^libre$|^disponible$|^vac[ií]o$/i.test(nombre)) { if (correo || clave) libres.push({ hoja: nombreHoja, fila: n, plataforma: plat.etiqueta }); else omitidas++; return; }
+      const fp = fechaDePago(v("dia"), hoy);
+      if (!fp) { avisos.push({ hoja: nombreHoja, fila: n, nivel: "error", texto: `«Día que paga» no válido para ${nombre}: «${v("dia")}» (escriba el día, de 1 a 31).` }); return; }
+      let precio = null; if (v("paga")) { try { precio = aCentavos(v("paga")); } catch (_) { avisos.push({ hoja: nombreHoja, fila: n, nivel: "error", texto: `«Lo que paga» no válido para ${nombre}: «${v("paga")}».` }); return; } }
+      else avisos.push({ hoja: nombreHoja, fila: n, nivel: "aviso", texto: `${nombre}: sin «Lo que paga».` });
+      if (!correo && !clave && !v("perfil")) avisos.push({ hoja: nombreHoja, fila: n, nivel: "aviso", texto: `${nombre}: sin correo ni clave; su ficha no mostrará acceso.` });
+      if (correo && correo.includes("@") && !RE_MAIL.test(correo)) avisos.push({ hoja: nombreHoja, fila: n, nivel: "aviso", texto: `${nombre}: el correo no parece válido.` });
+      if (/mala|vencid|cambiar|no sirve/i.test(clave)) avisos.push({ hoja: nombreHoja, fila: n, nivel: "aviso", texto: `${nombre}: la clave dice «${clave.replace(/[^\p{L}\s]/gu, "").slice(0, 20)}»; corríjala después en su ficha.` });
+      const dRaw = sinAcentos(v("dispositivo")), dispositivo = /^(tv|tele|smart|roku)/.test(dRaw) ? "tv" : /^(cel|movil|telefono|tablet|iphone|android|pc|lap|compu)/.test(dRaw) ? "cel" : "";
+      if (PERFILES_CON_DISPOSITIVO.has(plat.clave) && !dispositivo && (correo || clave)) avisos.push({ hoja: nombreHoja, fila: n, nivel: "aviso", texto: `${nombre}: falta «Dispositivo» (Celular o TV); la ficha lo pedirá antes de mostrar el acceso.` });
+      const claveP = `n:${sinAcentos(nombre)}`;
+      if (!personas.has(claveP)) personas.set(claveP, { clave: claveP, codigo: "", nombre, allianceId, servicios: 0, plataformas: [], filas: [] });
+      const p = personas.get(claveP); p.servicios++; p.plataformas.push(plat.etiqueta); p.filas.push(`${nombreHoja}:${n}`);
+      const claveS = ["p", claveP, plat.clave, sinAcentos(correo), sinAcentos(v("perfil"))].join("|");
+      if (vistos.has(claveS) || existentes.has(claveS)) { avisos.push({ hoja: nombreHoja, fila: n, nivel: "error", texto: `${nombre}: repetido (mismo cliente, plataforma, correo y perfil)${existentes.has(claveS) ? " — ya estaba importado" : ""}.` }); return; }
+      vistos.add(claveS);
+      servicios.push({ hoja: nombreHoja, fila: n, clave: claveS, persona: claveP, plataforma: plat.clave, servicio: plat.etiqueta, precioCentavos: precio, correo, claveAcceso: clave, perfil: v("perfil"), pin: v("pin").slice(0, 12), dispositivo, vence: fp.ymd, diaPago: fp.dia, diaPagoProveedor: /^\d{1,2}$/.test(v("proveedor")) ? Number(v("proveedor")) : null, notas: v("notas").slice(0, 200), allianceId });
+    });
+  }
+  const lista = [...personas.values()], errores = avisos.filter((a) => a.nivel === "error").length;
+  return { personas: lista, servicios, avisos, omitidas, errores, libres, cruzados: lista.filter((p) => p.servicios > 1).map((p) => ({ nombre: p.nombre, plataformas: p.plataformas })),
+    listo: errores === 0 && servicios.length > 0, loteId: servicios.length ? claveLote("importar", servicios.map((s) => s.clave), allianceId) : "" };
 }
 
 // ---------------------------------------------------------------------------------------------- sorteos de la alianza (R221)
@@ -295,4 +386,5 @@ module.exports = {
   calcularRenovacion, distribuirCostoCuenta, amortizarCosto, calcularCorte,
   ESTADOS, transicion, instantanea, verificarInstantanea, ajusteCompensatorio,
   claveLote, confirmarCobrosLote, mapearEncabezados, previaImportacion,
+  previaPlataformas, plataformaDeHoja, fechaDePago, proximaFechaDia,
 };
