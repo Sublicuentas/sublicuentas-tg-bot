@@ -1,5 +1,4 @@
 // lib_alianza_sesion.js · COPIA FIEL de Sublichat HQ api/_alianza-sesion.js (R222).
-// api/_alianza-sesion.js · R213 — ETAPA B (Publinexthn): sesión propia de la alianza, SOLO para api/alianza.js.
 // --------------------------------------------------------------------------------------------------------------
 // · Un usuario de alianza (rol alianza_publinexthn en AUTH_USERS_JSON) NUNCA recibe token de Firebase.
 //   Recibe este token firmado por el servidor («alz1.…»). Las demás APIs validan con verifyIdToken de Firebase,
@@ -15,7 +14,10 @@ const DURACION_MS = 12 * 60 * 60 * 1000;
 const COL = 'alianza_sesiones';
 // Rol → alianza. Un rol nuevo de alianza se agrega aquí y en ningún otro lado.
 const ROLES = Object.freeze({ alianza_publinexthn: 'publinexthn' });
-const MARCAS = Object.freeze({ publinexthn: { nombre: 'Publinexthn', prefijo: 'PUB' } });
+// R228 · inicio: la alianza cuenta desde esa fecha. No hay corte de noviembre 2026; lo que Diana cobró antes ya es suyo.
+const MARCAS = Object.freeze({ publinexthn: { nombre: 'Publinexthn', prefijo: 'PUB', inicio: '2026-12-01', telefono: '+50494919946' } });
+/** Fecha (AAAA-MM-DD) desde la que cuenta la alianza. ALIANZA_INICIO_<ID> solo existe para las pruebas automáticas. */
+function inicioAlianza(id) { const env = process.env['ALIANZA_INICIO_' + String(id || '').toUpperCase()]; return (/^\d{4}-\d{2}-\d{2}$/.test(env || '') ? env : '') || (MARCAS[id] && MARCAS[id].inicio) || '2000-01-01'; }
 
 const norm = (v) => String(v == null ? '' : v).trim().toLowerCase();
 const esRolAlianza = (rol) => Object.prototype.hasOwnProperty.call(ROLES, norm(rol));
@@ -92,4 +94,4 @@ async function revocarSesion(db, sid, por, { ahora = Date.now() } = {}) {
   return true;
 }
 
-module.exports = { VERSION, DURACION_MS, COL, ROLES, MARCAS, esRolAlianza, allianceDeRol, esTokenAlianza, secreto, firmar, leerToken, crearSesion, verificarSesion, revocarSesion };
+module.exports = { VERSION, DURACION_MS, COL, ROLES, MARCAS, esRolAlianza, allianceDeRol, esTokenAlianza, secreto, firmar, leerToken, crearSesion, verificarSesion, revocarSesion, inicioAlianza };

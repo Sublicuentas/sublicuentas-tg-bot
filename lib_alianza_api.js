@@ -1,4 +1,4 @@
-// lib_alianza_api.js · COPIA FIEL de Sublichat HQ api/alianza.js (R223). Misma lógica en Web, APK y bot: no editar aquí sin copiar allá.
+// lib_alianza_api.js · COPIA FIEL de Sublichat HQ api/alianza.js (R228). Misma lógica en Web, APK y bot: no editar aquí sin copiar allá.
 // api/alianza.js · R213 — ETAPA B (Publinexthn): ÚNICA puerta de datos de una alianza. POST { accion, ... }.
 // --------------------------------------------------------------------------------------------------------------
 // · Diana (rol alianza_publinexthn) entra con el token «alz1.…» de api/_alianza-sesion.js. Ve y escribe SOLO lo de
@@ -219,6 +219,12 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
   const claveP = (p) => txt(p, 60).toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
   const centavos = (v, campo) => { try { const c = M.aCentavos(v); if (c < 0) throw new Error(); return c; } catch (_) { const e = new Error(`${campo} no válido.`); e.publico = e.message; throw e; } };
   const fechaOk = (f) => { const s = txt(f, 10) || hoy; try { M.periodoCorte(s); } catch (_) { return null; } return s > hoy ? null : s; };
+  // R228 · la alianza empieza en MARCAS[id].inicio (Publinexthn: 01/12/2026). Antes no hay corte, y un cobro de antes no entra:
+  // ese dinero ya era de Diana. El corte «actual» antes del inicio es el primero (01–15 de diciembre).
+  const inicioDe = (aid) => ALZ.inicioAlianza(aid);
+  const perActual = (aid) => M.periodoCorte(hoy < inicioDe(aid) ? inicioDe(aid) : hoy);
+  const antesDelInicio = (aid, per) => per.fin < inicioDe(aid);
+  const fmtIni = (aid) => inicioDe(aid).split('-').reverse().join('/');
   const vistaCobro = (id, d) => ({ id, clienteId: d.clienteId, clienteCodigo: d.clienteCodigo || '', clienteNombre: d.clienteNombre || '', plataforma: d.plataforma, tipo: d.tipo || 'nueva', vence: d.vence || null, canal: d.canal || '', comboId: d.comboId || null, origen: d.origen || 'alianza', pedidoId: d.pedidoId || null, anulado: !!d.anulado, cuentaRef: d.cuentaRef || '',
     precio: L(d.ingresoCentavos), costo: L(d.costoCentavos), costoVerificado: !!d.costoVerificado, cobrado: !!d.cobroConfirmado, fechaCobro: d.fechaCobro || null, periodoId: d.periodoId || null, corteId: d.corteId || null });
   const leerCobros = async (allianceId) => (await db.collection(C.COB).where('allianceId', '==', allianceId).get()).docs.map((d) => ({ id: d.id, ...(d.data() || {}) })).filter((x) => x.allianceId === allianceId);
@@ -321,7 +327,7 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
   if (accion === 'agregar_cupos_vacios' || accion === 'quitar_cargo') { // Sublicuentas: cupos vacíos de cuentas compartidas → 50/50
     const bloqueo = soloSub(); if (bloqueo) return bloqueo;
     const allianceId = alianzaDe(); if (!ALZ.MARCAS[allianceId]) return no(400, 'Falta alianza.');
-    let per; try { per = M.periodoPorId(b.periodoId); } catch (_) { return no(400, 'Corte no válido.'); }
+    let per; try { per = M.periodoPorId(b.periodoId); } catch (_) { return no(400, 'Corte no válido.'); } if (antesDelInicio(alianzaDe(), per)) return no(400, `La alianza empieza el ${fmtIni(alianzaDe())}: no hay corte antes.`);
     if ((await db.collection(C.COR).doc(`${allianceId}_${per.id}`).get()).exists) return no(409, 'Ese corte ya está cerrado. Corrija con un ajuste.');
     if (accion === 'quitar_cargo') {
       const sn = await db.collection(C.CAR).doc(idSeguro(b.id)).get(); const d = sn.exists ? sn.data() || {} : null;
@@ -342,7 +348,8 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
   if (accion === 'listar_cargos') {
     const allianceId = alianzaDe(); if (!ALZ.MARCAS[allianceId]) return no(400, 'Falta alianza.');
     const sn = await db.collection(C.ALZ).doc(allianceId).get(); const fijos = (((sn.exists && sn.data()) || {}).fijos) || [];
-    let per = null; try { per = M.periodoPorId(b.periodoId || M.periodoCorte(hoy).id); } catch (_) { return no(400, 'Corte no válido.'); }
+    let per = null; try { per = M.periodoPorId(b.periodoId || perActual(allianceId).id); } catch (_) { return no(400, 'Corte no válido.'); }
+    if (antesDelInicio(allianceId, per)) return no(400, `La alianza empieza el ${fmtIni(allianceId)}: no hay corte antes.`);
     const cs = (await db.collection(C.CAR).where('allianceId', '==', allianceId).get()).docs.map((d) => ({ id: d.id, ...(d.data() || {}) })).filter((c) => c.allianceId === allianceId && c.periodoId === per.id && !c.anulado);
     return ok({ periodoId: per.id, fijos: fijos.filter((f) => !f.hasta).map((f) => ({ id: f.id, plataforma: f.plataforma, cuentaRef: f.cuentaRef, costo: L(f.costoCentavos), desde: f.desde })),
       cuposVacios: cs.map((c) => ({ id: c.id, descripcion: c.descripcion, costo: L(c.costoCentavos) })) });
@@ -368,6 +375,7 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
     if (vence) { try { M.periodoCorte(vence); } catch (_) { return no(400, 'Fecha de vencimiento no válida.'); } }
     const fecha = cobrado ? fechaOk(b.fechaCobro) : null;
     if (cobrado && !fecha) return no(400, 'Fecha de cobro no válida (no puede ser futura).');
+    if (cobrado && fecha < inicioDe(actor.allianceId)) return no(400, `La alianza cuenta desde el ${fmtIni(actor.allianceId)}: un cobro de antes no entra al corte (ese dinero ya era de Diana). Déjelo pendiente o use la fecha en que se cobró desde el inicio.`); // R228
     const opRef = db.collection(C.OPS).doc(`${actor.allianceId}_${operationId}`);
     const alzRef = db.collection(C.ALZ).doc(actor.allianceId);
     const r = await db.runTransaction(async (tx) => {
@@ -397,6 +405,7 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
     const ids = [...new Set((Array.isArray(b.ids) ? b.ids : []).map(idSeguro).filter(Boolean))].slice(0, 200);
     if (!ids.length) return no(400, 'Elija los cobros.');
     const fecha = fechaOk(b.fechaCobro); if (!fecha) return no(400, 'Fecha de cobro no válida (no puede ser futura).');
+    if (fecha < inicioDe(actor.allianceId)) return no(400, `La alianza cuenta desde el ${fmtIni(actor.allianceId)}: un cobro de antes no entra al corte (ese dinero ya era de Diana). Déjelo pendiente o use la fecha en que se cobró desde el inicio.`); // R228
     const opRef = db.collection(C.OPS).doc(`${actor.allianceId}_lote_${M.claveLote('confirmar_cobros', ids, actor.allianceId)}`);
     const r = await db.runTransaction(async (tx) => {
       const op = await tx.get(opRef); if (op.exists) return { duplicado: true, confirmados: 0 };
@@ -447,16 +456,17 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
 
   if (accion === 'ver_corte') { // vista en vivo del corte (o la instantánea si ya se cerró)
     const allianceId = alianzaDe(); if (!allianceId) return no(400, 'Falta alianza.');
-    let per; try { per = b.periodoId ? M.periodoPorId(b.periodoId) : M.periodoCorte(hoy); } catch (_) { return no(400, 'Corte no válido.'); }
+    let per; try { per = b.periodoId ? M.periodoPorId(b.periodoId) : perActual(allianceId); } catch (_) { return no(400, 'Corte no válido.'); }
+    if (antesDelInicio(allianceId, per)) return ok({ estado: 'ANTES_DEL_INICIO', periodoId: per.id, inicioAlianza: inicioDe(allianceId), resumen: null, mensaje: `La alianza empieza el ${fmtIni(allianceId)}: no hay corte antes.` }); // R228 · las pantallas lo saltan
     const cerrado = await db.collection(C.COR).doc(`${allianceId}_${per.id}`).get();
     if (cerrado.exists) { const d = cerrado.data(); return ok({ estado: d.estado, cerradoAt: d.cerradoAt, resumen: d.resumen, instantanea: d.instantanea, integra: M.verificarInstantanea(d.instantanea), libro: d.libro || null }); }
     const { cobros, corte } = await calcular(allianceId, per.id);
-    return ok({ estado: 'ABIERTO', sePuedeCerrar: hoy >= per.fin, resumen: vistaCorte(corte, cobros) });
+    return ok({ estado: 'ABIERTO', periodoId: per.id, inicioAlianza: inicioDe(allianceId), sePuedeCerrar: hoy >= per.fin, resumen: vistaCorte(corte, cobros) });
   }
 
   if (accion === 'revisar_perdida') { // Sublicuentas autoriza cerrar un corte con utilidad negativa
     const bloqueo = soloSub(); if (bloqueo) return bloqueo;
-    const allianceId = alianzaDe(); let per; try { per = M.periodoPorId(b.periodoId); } catch (_) { return no(400, 'Corte no válido.'); }
+    const allianceId = alianzaDe(); let per; try { per = M.periodoPorId(b.periodoId); } catch (_) { return no(400, 'Corte no válido.'); } if (antesDelInicio(alianzaDe(), per)) return no(400, `La alianza empieza el ${fmtIni(alianzaDe())}: no hay corte antes.`);
     if (!ALZ.MARCAS[allianceId]) return no(400, 'Falta alianza.');
     const nota = txt(b.nota, 300); if (!nota) return no(400, 'Escriba la nota de revisión.');
     await db.runTransaction(async (tx) => {
@@ -468,7 +478,7 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
 
   if (accion === 'cerrar_corte') { // Diana cierra el 15 o el último día; desde aquí cuenta como ingreso de Sublicuentas
     const bloqueo = soloAlianza(); if (bloqueo) return bloqueo;
-    let per; try { per = M.periodoPorId(b.periodoId); } catch (_) { return no(400, 'Corte no válido.'); }
+    let per; try { per = M.periodoPorId(b.periodoId); } catch (_) { return no(400, 'Corte no válido.'); } if (antesDelInicio(alianzaDe(), per)) return no(400, `La alianza empieza el ${fmtIni(alianzaDe())}: no hay corte antes.`);
     if (hoy < per.fin) return no(409, `Este corte se cierra el ${per.fin}.`);
     const allianceId = actor.allianceId, corteRef = db.collection(C.COR).doc(`${allianceId}_${per.id}`);
     const previo = await corteRef.get();
@@ -497,7 +507,7 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
 
   if (accion === 'reintentar_libro') { // Sublicuentas: si el libro falló al cerrar, se reintenta (no duplica)
     const bloqueo = soloSub(); if (bloqueo) return bloqueo;
-    const allianceId = alianzaDe(); let per; try { per = M.periodoPorId(b.periodoId); } catch (_) { return no(400, 'Corte no válido.'); }
+    const allianceId = alianzaDe(); let per; try { per = M.periodoPorId(b.periodoId); } catch (_) { return no(400, 'Corte no válido.'); } if (antesDelInicio(alianzaDe(), per)) return no(400, `La alianza empieza el ${fmtIni(alianzaDe())}: no hay corte antes.`);
     const ref = db.collection(C.COR).doc(`${allianceId}_${per.id}`);
     if (!(await ref.get()).exists) return no(404, 'No existe.');
     return ok({ libro: await asentarEnLibro(db, ref, ahora) });
@@ -505,7 +515,7 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
 
   if (accion === 'reportar_pago') { // Diana avisa que pagó; el dinero lo registra Sublicuentas en Pendientes con el banco real
     const bloqueo = soloAlianza(); if (bloqueo) return bloqueo;
-    let per; try { per = M.periodoPorId(b.periodoId); } catch (_) { return no(400, 'Corte no válido.'); }
+    let per; try { per = M.periodoPorId(b.periodoId); } catch (_) { return no(400, 'Corte no válido.'); } if (antesDelInicio(alianzaDe(), per)) return no(400, `La alianza empieza el ${fmtIni(alianzaDe())}: no hay corte antes.`);
     const ref = db.collection(C.COR).doc(`${actor.allianceId}_${per.id}`); const sn = await ref.get();
     if (!sn.exists) return no(404, 'Ese corte no está cerrado.');
     let monto; try { monto = centavos(b.monto, 'Monto'); } catch (e) { return no(400, e.publico); }
@@ -586,7 +596,7 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
     const allianceId = alianzaDe(); if (!ALZ.MARCAS[allianceId]) return no(400, 'Falta alianza.');
     const sn = await db.collection(C.ALZ).doc(allianceId).get(); const d = (sn.exists && sn.data()) || {};
     const costos = Object.values(d.costos || {}).map((c) => ({ plataforma: c.plataforma, costo: L(c.costoCentavos) })).sort((a, b2) => String(a.plataforma).localeCompare(String(b2.plataforma)));
-    return ok({ marca: ALZ.MARCAS[allianceId].nombre, perfil: { lema: 'Tu pantalla, tu mundo', contacto: '', horario: '', correo: '', ...(d.perfil || {}) }, costos, mediosPago: d.mediosPago || { lista: [], autorizado: false } });
+    return ok({ marca: ALZ.MARCAS[allianceId].nombre, perfil: { lema: 'Tu pantalla, tu mundo', contacto: ALZ.MARCAS[allianceId].telefono || '', horario: '', correo: '', ...(d.perfil || {}) }, costos, mediosPago: d.mediosPago || { lista: [], autorizado: false } });
   }
 
   if (accion === 'guardar_negocio') { // Diana: contacto, horario, correo y lema de su marca (los medios de cobro esperan autorización)

@@ -131,7 +131,7 @@ function crearAlianzaTg({ db, bot, enqueue, getDestinoChatIds, env = process.env
     const c = await llamar(actor, { accion: "ver_corte" });
     const r = c.resumen || {};
     const txt = c.estado === "ABIERTO"
-      ? `🧾 Corte ${corteTxt(M.periodoCorte(M.hoyHN(reloj())).id)}\nCobrado: ${r.ingresos} (${r.incluidos} cobros)\nCosto de cuentas: ${r.costos}\nGanancia: ${r.utilidad}\n${paraSub ? "50 % Diana" : "Mi 50 %"}: ${r.parteDiana}\n50 % Sublicuentas: ${r.parteSublicuentas}\n${paraSub ? "Diana paga" : "A pagar a Sublicuentas"}: ${r.aPagar}${r.porVerificarCosto ? `\n⚠️ ${r.porVerificarCosto} cobro(s) sin costo` : ""}${c.sePuedeCerrar && !paraSub ? "\n\nHoy ya puede cerrarlo en su portal." : ""}`
+      ? `🧾 Corte ${corteTxt(c.periodoId || M.periodoCorte(M.hoyHN(reloj())).id)}\nCobrado: ${r.ingresos} (${r.incluidos} cobros)\nCosto de cuentas: ${r.costos}\nGanancia: ${r.utilidad}\n${paraSub ? "50 % Diana" : "Mi 50 %"}: ${r.parteDiana}\n50 % Sublicuentas: ${r.parteSublicuentas}\n${paraSub ? "Diana paga" : "A pagar a Sublicuentas"}: ${r.aPagar}${r.porVerificarCosto ? `\n⚠️ ${r.porVerificarCosto} cobro(s) sin costo` : ""}${c.sePuedeCerrar && !paraSub ? "\n\nHoy ya puede cerrarlo en su portal." : ""}`
       : `🧾 Corte ${c.estado}`;
     await enviar(chatId, txt, kb(paraSub ? [[{ text: "⬅️ Alianza", callback_data: "alz:s:m" }]] : [[{ text: "🌐 Cerrar en el portal", url: portal() }], [{ text: "⬅️ Menú", callback_data: "alz:m" }]]));
   }
@@ -304,7 +304,9 @@ function crearAlianzaTg({ db, bot, enqueue, getDestinoChatIds, env = process.env
 
   // ---------------------------------------------------------------- tarea diaria 8:00 a. m.
   async function tareaDiaria() {
-    const hoy = M.hoyHN(reloj()), per = M.periodoCorte(hoy), diaCierre = hoy === per.fin;
+    // R228 · antes del inicio de la alianza (Publinexthn: 01/12/2026) no hay corte que cerrar ni aviso de cierre.
+    const inicio = ALZ.inicioAlianza(ALIANZA);
+    const hoy = M.hoyHN(reloj()), per = M.periodoCorte(hoy), diaCierre = hoy === per.fin && per.fin >= inicio;
     const vinculos = (await db.collection("alianza_telegram").where("allianceId", "==", ALIANZA).get()).docs.map((x) => x.data() || {}).filter((x) => x.activo && x.chatId);
     const diana = { tipo: "alianza", allianceId: ALIANZA, usuario: (vinculos[0] || {}).usuario || "", sid: null };
     const t = await llamar(diana, { accion: "tablero" });

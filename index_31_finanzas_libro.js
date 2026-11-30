@@ -11,6 +11,7 @@ const { bot, admin, db } = require("./index_01_core");
 const { pending, upsertPanel, logErr } = require("./index_02_utils_roles");
 const accessControl = require("./index_23_access_control");
 const R = require("./lib_finanzas_reglas");
+const reglaVend = require("./lib_regla_vendedor"); // R211 · Geisell 50 % (misma regla que APK y Web)
 
 const LIBRO = () => db.collection("finanzas_config").doc("libro_mayor");
 const lps = (n) => `L${R.fmt(n)}`;
@@ -595,15 +596,16 @@ function escribirPagoTg(tx, prep, lectura, cliente = {}) {
   const pagos = Array.isArray(prep.pagos) ? prep.pagos : [], dividido = pagos.length > 1;
   const ventaRef = db.collection("finanzas_movimientos").doc(`${id}_venta`), ingRef = db.collection("finanzas_movimientos").doc(`${id}_cobro`), cxcRef = db.collection(CXC).doc(id);
   const hoy = prep.fechaPago || hoyYmd(), now = new Date().toISOString(); // R110: día real del pago
+  const oblV = reglaVend.obligacionVendedor({ deudorTipo, vendedorNombre, saldo: ep.saldo }), deuda = oblV.obligacion; // R211
   const base = { origen: "telegram", origenCanal: "tg", registradoPor: actor.usuario, registradoPorId: actor.uid, ...fechaCampos(hoy), createdAt: now, updatedAt: now };
   const clsTg = require("./lib_catalogo_categorias").clasificarServicio({ plataforma: cliente.plataforma || "", tipoVenta: cliente.tipoVenta, categoria: cliente.categoria }); // R118
   const rel = { categoria: clsTg.categoria, tipoVenta: clsTg.tipoVenta, categoriaLabel: require("./lib_catalogo_categorias").CATEGORIAS[clsTg.categoria]?.finanzas || "", clienteId: cliente.clienteId || "", clienteNombre: String(cliente.nombre || "").slice(0, 80), compraId: cliente.compraId || "", plataforma: String(cliente.plataforma || "").slice(0, 40), tipoOrigen, operacionId: id, cicloId: lectura.cicloId, operationId: opId, fechaNueva: cliente.fechaNueva || "", fechaAnterior: cliente.fechaAnterior || "", vendedor: vendedorNombre };
-  tx.set(ventaRef, { ...base, movimientoId: ventaRef.id, tipo: "venta", subtipo: tipoOrigen === "compra" ? "compra_nueva" : "renovacion", monto: ep.total, montoRecibido: ep.recibido, saldoPendiente: ep.saldo, estadoPago: ep.estado, ...(dividido ? { pagosDetalle: pagos, pagoDividido: true } : {}), ...rel });
+  tx.set(ventaRef, { ...base, movimientoId: ventaRef.id, tipo: "venta", subtipo: tipoOrigen === "compra" ? "compra_nueva" : "renovacion", monto: ep.total, montoRecibido: ep.recibido, saldoPendiente: deuda, estadoPago: ep.estado, ...reglaVend.camposRegla(oblV), ...(dividido ? { pagosDetalle: pagos, pagoDividido: true } : {}), ...rel });
   // Oct-2026 · un ingreso por banco: _cobro, _cobro_2… (cada banco suma solo lo suyo)
   pagos.forEach((pg, i) => { const ref = i ? db.collection("finanzas_movimientos").doc(`${id}_cobro_${i + 1}`) : ingRef; tx.set(ref, { ...base, movimientoId: ref.id, tipo: "ingreso", subtipo: tipoOrigen === "compra" ? "cobro_compra" : "cobro_renovacion", monto: pg.monto, bancoId: pg.bancoId, banco: pg.banco, metodoPago: pg.banco, cobradoPor: actor.usuario, ...(dividido ? { pagoDividido: true, parte: i + 1, partes: pagos.length } : {}), ...(ep.saldo > 0 ? { cuentaId: cxcRef.id } : {}), ...rel }); });
-  if (ep.saldo > 0) tx.set(cxcRef, { cuentaId: cxcRef.id, deudorTipo, deudorId: deudorTipo === "cliente" ? rel.clienteId : vendedorNombre, deudorNombre: deudorTipo === "cliente" ? rel.clienteNombre : vendedorNombre, ...rel, montoTotalOperacion: ep.total, montoRecibidoInicial: ep.recibido, montoOriginalPendiente: ep.saldo, montoRecibidoPosterior: 0, saldoPendiente: ep.saldo, estado: ep.recibido > 0 ? "parcial" : "pendiente", cicloOrigen: lectura.cicloId, abonos: [], creadoPor: actor.usuario, createdAt: now, updatedAt: now });
+  if (ep.saldo > 0) tx.set(cxcRef, { cuentaId: cxcRef.id, deudorTipo, deudorId: deudorTipo === "cliente" ? rel.clienteId : vendedorNombre, deudorNombre: deudorTipo === "cliente" ? rel.clienteNombre : vendedorNombre, ...rel, montoTotalOperacion: ep.total, montoRecibidoInicial: ep.recibido, montoOriginalPendiente: deuda, montoRecibidoPosterior: 0, saldoPendiente: deuda, ...reglaVend.camposRegla(oblV), estado: ep.recibido > 0 ? "parcial" : "pendiente", cicloOrigen: lectura.cicloId, abonos: [], creadoPor: actor.usuario, createdAt: now, updatedAt: now });
   auditarTg(tx, actor, { modulo: tipoOrigen === "compra" ? "compras" : "renovaciones", accion: tipoOrigen === "compra" ? "compra_pago" : "renovacion_pago", targetType: "operacion", targetId: id, clienteId: rel.clienteId, compraId: rel.compraId, operationId: opId, monto: ep.total, after: { total: ep.total, recibido: ep.recibido, saldo: ep.saldo, estado: ep.estado, banco: banco?.nombre || "", responsable: ep.saldo > 0 ? deudorTipo : "" }, detalle: `${rel.clienteNombre} · ${rel.plataforma} · total ${ep.total} · recibido ${ep.recibido}${banco ? ` en ${banco.nombre}` : ""}${ep.saldo > 0 ? ` · pendiente ${ep.saldo} (${deudorTipo})` : ""}`, bancos: ep.recibido > 0 ? [{ bancoId: banco.id, monto: ep.recibido, direccion: "entrada" }] : [] });
-  return { duplicado: false, ...ep, cuentaId: ep.saldo > 0 ? cxcRef.id : "" };
+  return { duplicado: false, ...ep, saldo: deuda, saldoBruto: ep.saldo, reglaVendedor: oblV.regla, cuentaId: ep.saldo > 0 ? cxcRef.id : "" };
 }
 async function registrarOperacionPago(args) {
   const prep = await prepararPagoTg(args);
@@ -805,9 +807,27 @@ async function splitAgregar(chatId, p, monto) {
 }
 
 // -- hoja de pago (compra y renovación): total → recibido → banco → responsable → confirmar
+// R228 · Socias de una alianza (Diana · Publinexthn): sus ventas y renovaciones quedan SIEMPRE «Pago pendiente» a cargo de ella.
+const SOCIAS_PAGO_PENDIENTE = new Set(["diana"]);
+const claveSocia = (v) => String(v || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/\s+/g, " ").trim();
+async function vendedorDeOperacion(datos) {
+  try {
+    const clientId = String((datos.accion && datos.accion.clientId) || (datos.compra && datos.compra.clientId) || "");
+    if (!clientId) return "";
+    const sn = await db.collection("clientes").doc(clientId).get(); if (!sn.exists) return "";
+    const c = sn.data() || {}, sv = Array.isArray(c.servicios) ? c.servicios : [];
+    const compraId = String((datos.compra && datos.compra.compraId) || (datos.accion && datos.accion.compraId) || "");
+    const idx = datos.accion && Number.isInteger(Number(datos.accion.idx)) ? Number(datos.accion.idx) : -1;
+    const s = (compraId && sv.find((x) => String(x.compraId || "") === compraId)) || (idx >= 0 ? sv[idx] : null) || sv[0] || {};
+    return String(s.vendedor || c.vendedor || "").trim();
+  } catch (_) { return ""; }
+}
 async function iniciarPago(chatId, userId, datos) {
-  pending.set(String(chatId), { mode: "flPgTotal", ...datos, opId: newOpId(), userId: String(userId) });
+  const vend = await vendedorDeOperacion(datos);
+  const socia = SOCIAS_PAGO_PENDIENTE.has(claveSocia(vend));
+  pending.set(String(chatId), { mode: "flPgTotal", ...datos, opId: newOpId(), userId: String(userId), ...(socia ? { socioAuto: true, socioNombre: vend } : {}) });
   const compra = datos.tipoOrigen === "compra";
+  if (socia) return upsertPanel(chatId, `💵 *${compra ? "COMPRA NUEVA" : "RENOVAR"} · ${datos.etiqueta || "servicio"}*\n\n🤝 ${vend} es socia de la alianza: queda *pendiente de pago a su cargo*.\n\n1) Escriba el *monto total* acordado (ej. 220).`, compra ? [] : [[{ text: "❌ Cancelar", callback_data: "fl:ren:cancel" }]]);
   const kb = compra ? [[{ text: "🤝 Ya pagó por Socios", callback_data: "fl:pg:socio" }]] : [[{ text: "🛠 Ajuste sin pago (garantía/cortesía)", callback_data: "fl:ren:ajuste" }], [{ text: "❌ Cancelar", callback_data: "fl:ren:cancel" }]];
   return upsertPanel(chatId, `💵 *${compra ? "COMPRA NUEVA" : "RENOVAR"} · ${datos.etiqueta || "servicio"}*\n\n1) Escriba el *monto total* acordado (ej. 220).\nNo hay monto predeterminado.`, kb);
 }
@@ -830,6 +850,7 @@ async function siguientePaso(chatId, p) {
   p.mode = "flPgConfirm"; pending.set(String(chatId), p);
   const banco = p.bancoId ? (await loadMethods()).find((m) => m.id === p.bancoId) : null;
   let txt = [`💵 *Revisar ${p.tipoOrigen === "compra" ? "compra" : "renovación"}* · ${p.etiqueta || ""}`, "", `Monto total: *${lps(ep.total)}*`, `Recibido ahora: *${lps(ep.recibido)}*${p.bancosTxt ? ` en ${p.bancosTxt}` : banco ? ` en ${banco.nombre}` : ""}`, `Saldo pendiente: *${lps(ep.saldo)}*${ep.saldo > 0 ? ` (${p.responsable === "vendedor" ? `vendedor ${p.vendedorNombre}` : "cliente"})` : ""}`, `Estado: *${ep.estado.toUpperCase()}*`].join("\n");
+  { const oV = reglaVend.obligacionVendedor({ deudorTipo: p.responsable === "vendedor" ? "vendedor" : "cliente", vendedorNombre: p.vendedorNombre, saldo: ep.saldo }); if (oV.regla) txt += `\n🤝 ${oV.regla.etiqueta}: deuda con Sublicuentas *${lps(oV.obligacion)}* (de ${lps(oV.base)})`; } // R211
   const hoyF = hoyYmd(), fSel = p.fechaPago || hoyF;
   txt += `\n📅 Día que entró el dinero: *${ymdToDmy(fSel)}*${fSel === hoyF ? " (hoy)" : ""}`; // R110
   const kb = [[0, "Hoy"], [-1, "Ayer"], [-2, "Antier"]].map(([n, t]) => { const f = R.addDaysYmd(hoyF, n); return { text: `${f === fSel ? "✅ " : ""}${t} ${ymdToDmy(f).slice(0, 5)}`, callback_data: `fl:pg:fecha:${f}` }; });
@@ -854,10 +875,13 @@ async function confirmarPago(chatId, userId, p) {
     r = info?.pagoOperacion || null;
   }
   if (!r) r = await registrarOperacionPago({ tipoOrigen: p.tipoOrigen, total: p.total, recibido: p.recibido, bancoId: p.bancoId, pagos: p.pagos || null, responsable: p.responsable, vendedorNombre: p.vendedorNombre, cliente, opId: p.opId, actor, fechaPago: p.fechaPago || "" });
-  return bot.sendMessage(chatId, `✅ ${p.tipoOrigen === "compra" ? "Compra" : "Renovación"} registrada · *${r.estado.toUpperCase()}*${r.duplicado ? " (ya estaba registrada)" : ""}\nTotal ${lps(r.total)} · Recibido ${lps(r.recibido)} · Pendiente ${lps(r.saldo)}${cliente.fechaNueva ? `\nNueva fecha: ${cliente.fechaNueva}` : ""}`, { parse_mode: "Markdown" });
+  return bot.sendMessage(chatId, `✅ ${p.tipoOrigen === "compra" ? "Compra" : "Renovación"} registrada · *${r.estado.toUpperCase()}*${r.duplicado ? " (ya estaba registrada)" : ""}\nTotal ${lps(r.total)} · Recibido ${lps(r.recibido)} · Pendiente ${lps(r.saldo)}${r.reglaVendedor ? `\n🤝 ${r.reglaVendedor.etiqueta}: de ${lps(r.reglaVendedor.base)} le toca a Sublicuentas ${lps(r.reglaVendedor.obligacion)}` : ""}${cliente.fechaNueva ? `\nNueva fecha: ${cliente.fechaNueva}` : ""}`, { parse_mode: "Markdown" });
 }
 
 // -- pendientes de cobro
+// R211 · mes de ORIGEN de la deuda (cuándo nació), igual que en APK y Web
+const MESES_TG = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
+function mesOrigenTg(c = {}) { const m = String(c.fechaOperacion || c.fechaPago || c.createdAt || "").match(/^(\d{4})-(\d{2})/); return m ? `${MESES_TG[+m[2] - 1]} ${m[1]}` : "sin fecha"; }
 async function panelPendientes(chatId, tipo = "", page = 0) {
   const { rows, clientes, vendedores } = await carteraResumen();
   if (!tipo) return upsertPanel(chatId, `📋 *PENDIENTES DE COBRO*\n\n👤 Clientes: *${lps(clientes)}*\n🧑‍💼 Vendedores: *${lps(vendedores)}*\nTotal: *${lps(clientes + vendedores)}*\n\n(No suman a bancos ni al disponible hasta que se cobren)`, [[{ text: "👤 Clientes", callback_data: "fl:cxc:list:cliente:0" }, { text: "🧑‍💼 Vendedores", callback_data: "fl:cxc:list:vendedor:0" }], [{ text: "⬅️ Ciclo", callback_data: "fl:menu" }]]);
@@ -865,7 +889,7 @@ async function panelPendientes(chatId, tipo = "", page = 0) {
   const per = 8, pages = Math.max(1, Math.ceil(list.length / per)); page = Math.min(Math.max(0, page), pages - 1);
   const slice = list.slice(page * per, page * per + per);
   pending.set(String(chatId), { mode: "flCxcList", ids: slice.map((c) => c.id), tipo, page });
-  const txt = [`📋 *Pendientes · ${tipo === "vendedor" ? "Vendedores" : "Clientes"}* (${list.length})`, "", ...(slice.length ? slice.map((c, i) => `${i + 1}) ${c.deudorNombre || "—"} · ${lps(c.saldoPendiente)} · ${c.tipoOrigen === "compra" ? "Compra" : "Renovación"}${c.plataforma ? ` ${c.plataforma}` : ""}${c.deudorTipo === "vendedor" && c.clienteNombre ? ` (cliente ${c.clienteNombre})` : ""}`) : ["✅ Nada pendiente."])].join("\n");
+  const txt = [`📋 *Pendientes · ${tipo === "vendedor" ? "Vendedores" : "Clientes"}* (${list.length})`, "", ...(slice.length ? slice.map((c, i) => `${i + 1}) ${c.deudorNombre || "—"} · ${lps(c.saldoPendiente)} · ${c.tipoOrigen === "compra" ? "Compra" : "Renovación"}${c.plataforma ? ` ${c.plataforma}` : ""}${c.deudorTipo === "vendedor" && c.clienteNombre ? ` (cliente ${c.clienteNombre})` : ""} · origen ${mesOrigenTg(c)}${c.reglaVendedor ? " · 🤝50 %" : ""}`) : ["✅ Nada pendiente."])].join("\n");
   const nums = slice.map((_, i) => ({ text: `💵 ${i + 1}`, callback_data: `fl:cxc:pick:${i}` })); const kb = [];
   for (let i = 0; i < nums.length; i += 4) kb.push(nums.slice(i, i + 4));
   const nav = []; if (page > 0) nav.push({ text: "⬅️", callback_data: `fl:cxc:list:${tipo}:${page - 1}` }); if (page < pages - 1) nav.push({ text: "➡️", callback_data: `fl:cxc:list:${tipo}:${page + 1}` }); if (nav.length) kb.push(nav);
@@ -1018,7 +1042,8 @@ No se registró otro ingreso.`, { parse_mode: "Markdown" });
       pending.set(String(chatId), { mode: "flAbMonto", cuentaId: id, tipo: p.tipo, opId: newOpId() });
       return bot.sendMessage(chatId, `💵 *Abono · ${c.deudorNombre || "—"}* (${c.deudorTipo})
 ${c.tipoOrigen === "compra" ? "Compra" : "Renovación"} ${c.plataforma || ""} · total ${lps(c.montoTotalOperacion)}
-Pendiente: *${lps(c.saldoPendiente)}*
+Origen: ${mesOrigenTg(c)}${c.reglaVendedor ? `\n🤝 ${c.reglaVendedor.etiqueta}: deuda ${lps(c.reglaVendedor.obligacion)} de ${lps(c.reglaVendedor.base)} (lo que entregue se descuenta completo)` : ""}
+Pendiente: *${lps(c.saldoPendiente)}*${(c.abonos || []).length ? `\nAbonos: ${(c.abonos || []).slice(-5).map((a) => `${String(a.fechaEfectiva || a.fecha || "").slice(0, 10)} ${lps(a.monto)}`).join(" · ")}` : ""}
 
 Escriba cuánto pagó ahora:`, { parse_mode: "Markdown" });
     }
@@ -1063,7 +1088,9 @@ async function handleText(chatId, userId, text, p) {
     if (String(p.mode).startsWith("flCc")) return textoCuentaCompleta(chatId, userId, t, p); // R118
     if (p.mode === "flPgTotal") {
       if (!(num > 0)) return bot.sendMessage(chatId, "Escriba el monto total acordado (mayor que 0), ej. 220.");
-      p.total = R.money(num); p.mode = "flPgRecibido"; pending.set(String(chatId), p);
+      p.total = R.money(num);
+      if (p.socioAuto) { p.recibido = 0; p.responsable = "vendedor"; p.vendedorNombre = p.socioNombre; return siguientePaso(chatId, p); } // R228 · socia: todo pendiente a su cargo
+      p.mode = "flPgRecibido"; pending.set(String(chatId), p);
       return bot.sendMessage(chatId, `Total: ${lps(p.total)}\n2) ¿Cuánto recibió *ahora*? (escriba 0 si no pagó nada)`, { parse_mode: "Markdown" });
     }
     if (p.mode === "flPgRecibido") {
