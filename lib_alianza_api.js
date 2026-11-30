@@ -1190,6 +1190,64 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
     return ok({ duplicado: false, loteId: p.loteId, ...(await aplicarSocia(db, aid, actor, ahora, p)) });
   }
 
+  // ================================================================ R230 · ¿el usuario de la alianza puede entrar? (sin mostrar secretos)
+  // Revisa ALIANZA_USERS_JSON: que se lea, que el rol sea de alianza, que la huella tenga el formato correcto y que el
+  // nombre NO choque con un usuario de AUTH_USERS_JSON (si choca, el login usa ese otro usuario y la clave «no sirve»).
+  if (accion === 'estado_usuario_alianza') {
+    const bloqueo = soloSub(); if (bloqueo) return bloqueo;
+    const aid = alianzaDe(); if (!ALZ.MARCAS[aid]) return no(400, 'Falta alianza.');
+    let az = null, auth = {}; const crudo = String(process.env.ALIANZA_USERS_JSON || '').trim();
+    try { auth = JSON.parse(process.env.AUTH_USERS_JSON || '{}') || {}; } catch (_) { auth = {}; }
+    let variable = 'ok';
+    if (!crudo) { variable = 'falta'; az = {}; } else { try { az = JSON.parse(crudo); } catch (_) { variable = 'mal_formada'; az = {}; } }
+    const authMin = new Set(Object.keys(auth).map((k) => k.trim().toLowerCase()));
+    const usuarios = Object.entries(az || {}).map(([u, r]) => {
+      const rol = String((r || {}).role || ''), h = String((r || {}).passwordHash || '');
+      const huellaOk = /^pbkdf2\$\d{4,7}\$[^$]+\$[0-9a-f]{64}$/.test(h);
+      const choca = authMin.has(u.trim().toLowerCase());
+      const alianzaDeRol = ALZ.esRolAlianza(rol) ? rol.replace(/^alianza_/, '') : '';
+      return { usuario: u, origen: 'Vercel (ALIANZA_USERS_JSON)', minusculas: u === u.trim().toLowerCase(), rolOk: ALZ.esRolAlianza(rol), alianza: alianzaDeRol, huellaOk, chocaConAuth: choca,
+        listo: ALZ.esRolAlianza(rol) && huellaOk && !choca && u === u.trim().toLowerCase() && alianzaDeRol === aid };
+    });
+    try { // R230 · los creados desde Sublichat (alianza_usuarios)
+      const fs = await db.collection('alianza_usuarios').where('allianceId', '==', aid).get();
+      for (const d of fs.docs) { const r = d.data() || {}; if (r.allianceId !== aid) continue; const huellaOk = /^pbkdf2\$\d{4,7}\$[^$]+\$[0-9a-f]{64}$/.test(String(r.passwordHash || '')), choca = authMin.has(d.id);
+        usuarios.push({ usuario: d.id, origen: 'Sublichat', minusculas: true, rolOk: ALZ.esRolAlianza(r.role), alianza: aid, huellaOk, chocaConAuth: choca, activo: r.activo !== false, actualizadoAt: r.actualizadoAt || '', listo: ALZ.esRolAlianza(r.role) && huellaOk && !choca && r.activo !== false }); }
+    } catch (_) {}
+    const st = await db.collection(C.ALZ).doc(aid).get(); const pausada = !!((st.exists && st.data()) || {}).pausada;
+    const listo = usuarios.find((x) => x.listo);
+    return ok({ variable, usuarios, pausada, consejo: listo ? (pausada ? `El usuario «${listo.usuario}» está bien, pero la alianza está EN PAUSA: reanúdela para que pueda entrar.` : `Listo: Diana entra con el usuario «${listo.usuario}» y su clave.`) : (usuarios.length ? 'Ningún usuario está listo: revise la fila marcada o cree la clave aquí abajo.' : 'Aún no hay usuario para la alianza: créelo aquí abajo con el usuario «publinexthn».') });
+  }
+
+  // ================================================================ R230 · crear o cambiar el usuario de la alianza desde Sublichat
+  // Sublicuentas escribe la clave en su propio panel; se guarda SOLO la huella (pbkdf2) en alianza_usuarios/{usuario}.
+  // La clave nunca se guarda, nunca se devuelve y nunca va a la bitácora. Al cambiarla se cierran las sesiones abiertas
+  // y se limpia el bloqueo por intentos fallidos de ese usuario.
+  if (accion === 'fijar_clave_alianza') {
+    const bloqueo = soloSub(); if (bloqueo) return bloqueo;
+    const aid = alianzaDe(); if (!ALZ.MARCAS[aid]) return no(400, 'Falta alianza.');
+    const usuario = String(b.usuario || aid).trim().toLowerCase();
+    if (!/^[a-z0-9._-]{3,30}$/.test(usuario)) return no(400, 'Usuario no válido (minúsculas, sin espacios).');
+    let auth = {}; try { auth = JSON.parse(process.env.AUTH_USERS_JSON || '{}') || {}; } catch (_) {}
+    if (Object.keys(auth).some((k) => k.trim().toLowerCase() === usuario)) return no(409, `«${usuario}» ya es un usuario de Sublicuentas: use otro nombre (por ejemplo «${aid}»).`);
+    const clave = String(b.clave == null ? '' : b.clave);
+    if (clave.length < 10 || !/[A-Za-z]/.test(clave) || !/\d/.test(clave)) return no(400, 'La clave debe tener al menos 10 caracteres, con letras y números.');
+    const crypto = require('crypto'), salt = crypto.randomBytes(16).toString('hex'), iter = 120000;
+    const passwordHash = `pbkdf2$${iter}$${salt}$${crypto.pbkdf2Sync(clave, salt, iter, 32, 'sha256').toString('hex')}`;
+    const ref = db.collection('alianza_usuarios').doc(usuario);
+    const antes = await ref.get();
+    if (antes.exists && ((antes.data() || {}).allianceId || aid) !== aid) return no(409, 'Ese usuario es de otra alianza.');
+    await db.runTransaction(async (tx) => {
+      tx.set(ref, { role: `alianza_${aid}`, allianceId: aid, passwordHash, activo: true, actualizadoAt: ahora, por: actor.usuario, ...(antes.exists ? {} : { creadoAt: ahora }) }, { merge: true });
+      tx.set(db.collection('login_attempts').doc('sublichat_' + usuario), { fallos: 0, bloqueadoHasta: 0, limpiadoAt: ahora }, { merge: true });
+      auditar(tx, db, actor, { allianceId: aid, accion: 'fijar_clave_alianza', objetivo: `alianza_usuarios/${usuario}`, despues: { usuario, nuevo: !antes.exists } }, ahora);
+    });
+    // Sesiones abiertas de ese usuario: se cierran (debe entrar con la clave nueva)
+    let cerradas = 0;
+    try { const ses = await db.collection(C.SES).where('allianceId', '==', aid).get(); for (const d of ses.docs) { const x = d.data() || {}; if (x.usuario === usuario && !x.revocada) { await db.collection(C.SES).doc(d.id).set({ revocada: true, revocadaAt: ahora, motivo: 'clave_cambiada' }, { merge: true }); cerradas++; } } } catch (_) {}
+    return ok({ usuario, nuevo: !antes.exists, sesionesCerradas: cerradas });
+  }
+
   // ================================================================ R222 · ETAPA J — interruptor de la alianza
   // Pausada: Diana no entra (ni Web, ni APK, ni bot); sus datos quedan intactos. Sirve para activar por pasos y como reversa rápida.
   if (accion === 'estado_alianza' || accion === 'pausar_alianza' || accion === 'reanudar_alianza') {
