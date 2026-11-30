@@ -703,6 +703,34 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
     return ok({ marca: ALZ.MARCAS[allianceId].nombre, perfil: { lema: 'Tu pantalla, tu mundo', contacto: ALZ.MARCAS[allianceId].telefono || '', horario: '', correo: '', ...(d.perfil || {}) }, costos, mediosPago: d.mediosPago || { lista: [], autorizado: false } });
   }
 
+  // R232 · Logo y personaje propios de la alianza: Diana (o Sublicuentas por ella) los cambia en «Mi negocio».
+  // Se guardan aparte (alianza_marcas/{id}), se sirven por URL con versión y salen en el portal, la APK y las fichas.
+  if (accion === 'ver_marca') {
+    const aid = alianzaDe(); if (!ALZ.MARCAS[aid]) return no(400, 'Falta alianza.');
+    const sn = await db.collection('alianza_marcas').doc(aid).get(); const d = (sn.exists && sn.data()) || {};
+    const v = encodeURIComponent(String(d.actualizadoAt || ''));
+    return ok({ logo: d.logo ? `/api/alianza?marca=${aid}&img=logo&v=${v}` : '', personaje: d.personaje ? `/api/alianza?marca=${aid}&img=personaje&v=${v}` : '' });
+  }
+  if (accion === 'guardar_marca') {
+    const aid = alianzaDe(); if (!ALZ.MARCAS[aid]) return no(400, 'Falta alianza.');
+    const cambios = {};
+    for (const k of ['logo', 'personaje']) {
+      if (b[k] === undefined) continue;
+      if (b[k] === null || b[k] === '') { cambios[k] = null; continue; } // volver a la imagen original
+      const t = String(b[k]);
+      if (!/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(t)) return no(400, 'La imagen debe ser PNG, JPG o WEBP.');
+      if (t.length > 420000) return no(400, 'La imagen es muy pesada (máximo ≈300 KB).');
+      cambios[k] = t;
+    }
+    if (!Object.keys(cambios).length) return no(400, 'Elija una imagen.');
+    const ref = db.collection('alianza_marcas').doc(aid);
+    await db.runTransaction(async (tx) => {
+      tx.set(ref, { ...cambios, allianceId: aid, actualizadoAt: ahora, por: actor.usuario }, { merge: true });
+      auditar(tx, db, actor, { allianceId: aid, accion: 'guardar_marca', objetivo: `alianza_marcas/${aid}`, despues: Object.fromEntries(Object.entries(cambios).map(([k, v]) => [k, v ? 'imagen nueva' : 'original'])) }, ahora);
+    });
+    return ok({ guardado: Object.keys(cambios) });
+  }
+
   if (accion === 'guardar_negocio') { // Diana: contacto, horario, correo y lema de su marca (los medios de cobro esperan autorización)
     const bloqueo = soloAlianza(); if (bloqueo) return bloqueo;
     const p = b.perfil || {};
@@ -1295,6 +1323,7 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
 module.exports = async function handler(req, res) {
   res.setHeader('Cache-Control', 'private, no-store, max-age=0');
   if (req.method === 'OPTIONS') return res.status(200).end();
+  if (req.method === 'GET' && req.query && req.query.marca) return servirMarca(req, res); // R232 · logo y personaje propios (públicos: salen en la ficha)
   if (req.method !== 'POST') return res.status(405).json({ ok: false, error: 'Use POST.' });
   let db;
   try { db = getApp().firestore(); } catch (_) { return res.status(500).json({ ok: false, error: 'Servidor sin configurar.' }); }
@@ -1307,6 +1336,18 @@ module.exports = async function handler(req, res) {
     return res.status(500).json({ ok: false, error: 'No se pudo completar. Intente de nuevo.' });
   }
 };
+// R232 · Imagen de la marca de la alianza (logo o personaje) que Diana subió en «Mi negocio». Sin datos privados.
+async function servirMarca(req, res) {
+  const aid = idSeguro(req.query.marca), img = String(req.query.img || '');
+  if (!ALZ.MARCAS[aid] || !['logo', 'personaje'].includes(img)) return res.status(404).end();
+  let db; try { db = getApp().firestore(); } catch (_) { return res.status(500).end(); }
+  const sn = await db.collection('alianza_marcas').doc(aid).get(); const d = (sn.exists && sn.data()) || {};
+  const m = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)$/.exec(String(d[img] || ''));
+  if (!m) return res.status(404).end();
+  res.setHeader('Content-Type', m[1]); res.setHeader('Cache-Control', 'public, max-age=31536000, immutable'); res.setHeader('X-Content-Type-Options', 'nosniff');
+  return res.status(200).end(Buffer.from(m[2], 'base64'));
+}
+module.exports.servirMarca = servirMarca;
 module.exports.handleAlianza = handleAlianza;
 module.exports.resolverActor = resolverActor;
 module.exports._telefono = telefono;
