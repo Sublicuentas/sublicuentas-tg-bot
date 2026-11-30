@@ -4,6 +4,7 @@ const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
+process.env.ALIANZA_INICIO_PUBLINEXTHN = process.env.ALIANZA_INICIO_PUBLINEXTHN || "2000-01-01"; // R228 · estas pruebas no dependen de la fecha real de inicio (01/12/2026)
 function fakeDb() {
   const store = new Map(); let auto = 0;
   const cmp = (v) => (v && typeof v.toMillis === "function" ? v.toMillis() : v);
@@ -157,3 +158,18 @@ test("lib_alianza_api.js es copia fiel de Sublichat HQ api/alianza.js (solo camb
   assert.doesNotMatch(s, /require\('\.\/_/);
 });
 const M2 = require("../lib_alianza_motor");
+
+test("R228 · antes del inicio de la alianza no hay aviso de cierre de corte (no hubo corte de noviembre)", () => {
+  const src = fs.readFileSync(path.join(__dirname, "..", "index_41_alianza_tg.js"), "utf8");
+  assert.match(src, /diaCierre = hoy === per\.fin && per\.fin >= inicio;/);
+  assert.match(src, /const inicio = ALZ\.inicioAlianza\(ALIANZA\);/);
+  const ALZ = require("../lib_alianza_sesion.js"); const antes = process.env.ALIANZA_INICIO_PUBLINEXTHN; delete process.env.ALIANZA_INICIO_PUBLINEXTHN;
+  assert.equal(ALZ.inicioAlianza("publinexthn"), "2026-12-01"); process.env.ALIANZA_INICIO_PUBLINEXTHN = antes;
+});
+
+test("R228 · Telegram: si el vendedor es Diana (socia), compra y renovación pasan directo a «pendiente a cargo de Diana»", () => {
+  const src = fs.readFileSync(path.join(__dirname, "..", "index_31_finanzas_libro.js"), "utf8");
+  assert.match(src, /const SOCIAS_PAGO_PENDIENTE = new Set\(\["diana"\]\);/);
+  assert.match(src, /const vend = await vendedorDeOperacion\(datos\);/);
+  assert.match(src, /if \(p\.socioAuto\) \{ p\.recibido = 0; p\.responsable = "vendedor"; p\.vendedorNombre = p\.socioNombre; return siguientePaso\(chatId, p\); \}/);
+});
