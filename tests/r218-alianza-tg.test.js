@@ -173,3 +173,15 @@ test("R228 · Telegram: si el vendedor es Diana (socia), compra y renovación pa
   assert.match(src, /const vend = await vendedorDeOperacion\(datos\);/);
   assert.match(src, /if \(p\.socioAuto\) \{ p\.recibido = 0; p\.responsable = "vendedor"; p\.vendedorNombre = p\.socioNombre; return siguientePaso\(chatId, p\); \}/);
 });
+
+test("R229 · sorteos con tema/emoji/premio de todo tipo y paso de lo de Diana: misma lógica que Sublichat HQ", () => {
+  const T = require("../lib_sorteo_temas.js");
+  assert.equal(T.estilo({ tema: "navidad" }).emoji, "🎄");
+  assert.equal(T.premio({ tipo: "descuento_fijo", valor: 50 }).nombre, "L50 de descuento");
+  assert.equal(T.emojiValido("<b>"), "");
+  const src = fs.readFileSync(path.join(__dirname, "..", "lib_alianza_api.js"), "utf8");
+  assert.match(src, /COPIA FIEL de Sublichat HQ api\/alianza\.js \(R229\)/);
+  assert.match(src, /const SST = require\('\.\/lib_sorteo_temas\.js'\);/);
+  assert.match(src, /accion === 'traer_socia_previa' \|\| accion === 'traer_socia_confirmar'/);
+  assert.match(src, /await sincronizarSociaAuto\(db, filtro, actor, ahora\);/);
+});
