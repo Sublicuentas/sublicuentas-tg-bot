@@ -25,6 +25,14 @@ const NIVELES = Object.freeze([
 // R203b · Los dueños no participan (decisión 23/11/2026): Sublicuentas y Relojes (y sus nombres internos).
 const EXCLUIDOS_BASE = Object.freeze(["sublicuentas", "sublicuentas2", "relojes", "naara", "libni"]);
 const HN_OFFSET_MS = 6 * 3600000; // Honduras: UTC−6 todo el año (sin horario de verano)
+/* R233 · Nivel de cortesía por mes (decisión del dueño 30/11/2026): en noviembre 2026 SubliPoints arrancó a mitad de mes,
+   así que todo socio que VENDIÓ en noviembre (pedido pagado/entregado o renovación hecha) queda al menos en Diamante.
+   No se inventan puntos: se muestra el nivel de cortesía aparte. Se puede agregar otro mes en sublipoints_config/general.cortesias.
+   R233 · Canje en 2 meses: la recompensa de un mes se puede pedir ese mes y TODO el mes siguiente (1 mes a veces es poco).
+   Los puntos igual empiezan de cero cada mes. */
+const CORTESIAS_BASE = Object.freeze({ "2026-11": { nivel: "Diamante", motivo: "Arranque de SubliPoints: por sus ventas de noviembre" } });
+const MESES_CANJE = 2;
+const ESTADOS_VENTA = new Set(["pago confirmado", "entregado", "en proceso"]);
 
 function msDe(v) {
   if (!v) return 0;
@@ -35,6 +43,11 @@ function msDe(v) {
   const n = Date.parse(v); return Number.isFinite(n) ? n : 0;
 }
 function mesHN(v = Date.now()) { return new Date(msDe(v) - HN_OFFSET_MS).toISOString().slice(0, 7); }
+function sumarMes(mes, n) { const [y, m] = mes.split("-").map(Number); const d = new Date(Date.UTC(y, m - 1 + n, 1)); return d.toISOString().slice(0, 7); }
+/** Último día (AAAA-MM-DD) en que todavía se puede canjear la recompensa del mes. */
+function venceCanje(mes) { const sig = sumarMes(mes, MESES_CANJE); const d = new Date(Date.parse(sig + "-01T00:00:00Z") - 86400000); return d.toISOString().slice(0, 10); }
+/** Meses cuyo premio todavía se puede pedir hoy: el actual y el anterior. */
+function mesesCanjeables(hoy = mesHN()) { return Array.from({ length: MESES_CANJE }, (_, i) => sumarMes(hoy, -i)); }
 function nivelDe(puntos) {
   const p = Number(puntos) || 0;
   for (const n of NIVELES) if (p >= n.min) return n.nivel;
@@ -54,11 +67,12 @@ async function config(db) {
   const ref = db.collection(DOC_CFG[0]).doc(DOC_CFG[1]);
   const snap = await ref.get();
   const excl = (arr) => [...new Set([...EXCLUIDOS_BASE, ...(Array.isArray(arr) ? arr.map(normSocio) : [])])];
-  if (snap.exists) { const d = snap.data() || {}; if (d.inicio) return { inicio: String(d.inicio), excluidos: excl(d.excluidos) }; }
+  const cort = (c) => ({ ...CORTESIAS_BASE, ...(c && typeof c === "object" ? c : {}) });
+  if (snap.exists) { const d = snap.data() || {}; if (d.inicio) return { inicio: String(d.inicio), excluidos: excl(d.excluidos), cortesias: cort(d.cortesias) }; }
   const inicio = new Date().toISOString();
   try { await ref.create({ inicio, excluidos: [], creadoPor: "sistema (primera ejecución)", nota: "Fecha de entrada en vigor de SubliPoints. Pagos de pedidos/renovaciones creados antes no suman. Sublicuentas y Relojes siempre quedan fuera." }); }
-  catch (e) { if (!esYaExiste(e)) throw e; const d = (await ref.get()).data() || {}; return { inicio: String(d.inicio || inicio), excluidos: excl(d.excluidos) }; }
-  return { inicio, excluidos: excl([]) };
+  catch (e) { if (!esYaExiste(e)) throw e; const d = (await ref.get()).data() || {}; return { inicio: String(d.inicio || inicio), excluidos: excl(d.excluidos), cortesias: cort(d.cortesias) }; }
+  return { inicio, excluidos: excl([]), cortesias: cort() };
 }
 
 /** Unidades comerciales de un pedido: un servicio por renglón (× cantidad en cuentas completas). */
@@ -109,15 +123,32 @@ function agrupar(movs = []) {
   return Object.values(meses).map((g) => ({ ...g, puntos: Math.max(0, g.puntos), nivel: nivelDe(g.puntos) })).sort((a, b) => b.mes.localeCompare(a.mes));
 }
 
+const ORDEN_NIVEL = { "Sin nivel": 0, Diamante: 1, Leyenda: 2, Inmortal: 3 };
+const mayorNivel = (a, b) => ((ORDEN_NIVEL[b] || 0) > (ORDEN_NIVEL[a] || 0) ? b : a);
+/** ¿El socio vendió en ese mes? Pedidos pagados/entregados/en proceso o renovaciones hechas (sin cancelados). */
+async function vendioEnMes(db, sn, mes) {
+  const [c, r] = await Promise.all([db.collection("compras").where("socio_norm", "==", sn).get(), db.collection("renovaciones").where("socio_norm", "==", sn).get()]);
+  const enMes = (d) => mesHN(d.createdAt || d.fecha) === mes;
+  return c.docs.some((d) => { const x = d.data() || {}; return enMes(x) && ESTADOS_VENTA.has(String(x.estado || "").toLowerCase()); })
+    || r.docs.some((d) => { const x = d.data() || {}; return enMes(x) && x.renovado === true && x.estadoPago !== "anulado"; });
+}
+/** Nivel de cortesía del mes para ese socio (o null). */
+async function cortesiaDe(db, cfg, sn, mes) {
+  const c = (cfg.cortesias || {})[mes]; if (!c || !ORDEN_NIVEL[c.nivel] || cfg.excluidos.includes(sn)) return null;
+  return (await vendioEnMes(db, sn, mes)) ? { nivel: c.nivel, motivo: String(c.motivo || "Nivel de cortesía") } : null;
+}
+
 async function resumenSocio(db, socioNorm, mes = mesHN()) {
   const sn = normSocio(socioNorm);
   const [cfg, snap] = await Promise.all([config(db), db.collection(COL_MOV).where("socio_norm", "==", sn).get()]);
   const movs = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
   const meses = agrupar(movs);
-  const actual = meses.find((m) => m.mes === mes) || { mes, puntos: 0, ventasNuevas: 0, renovaciones: 0, nivel: "Sin nivel" };
+  const actual0 = meses.find((m) => m.mes === mes) || { mes, puntos: 0, ventasNuevas: 0, renovaciones: 0, nivel: "Sin nivel" };
+  const cortesia = await cortesiaDe(db, cfg, sn, mes).catch(() => null);
+  const actual = { ...actual0, nivelPuntos: actual0.nivel, cortesia, nivel: cortesia ? mayorNivel(actual0.nivel, cortesia.nivel) : actual0.nivel };
   const recientes = movs.filter((m) => m.mes === mes).sort((a, b) => msDe(b.createdAt) - msDe(a.createdAt)).slice(0, 30)
     .map((m) => ({ tipo: m.tipo, puntos: m.puntos, unidades: m.unidades, detalle: m.detalle || "", ref: m.ref || "", fecha: new Date(msDe(m.createdAt)).toISOString() }));
-  return { ok: true, excluido: cfg.excluidos.includes(sn), inicio: cfg.inicio, mes, puntos: actual.puntos, nivel: actual.nivel, siguiente: siguienteNivel(actual.puntos), ventasNuevas: actual.ventasNuevas, renovaciones: actual.renovaciones, meses: meses.slice(0, 12), movimientos: recientes, reglas: { ventaNueva: PUNTOS.venta_nueva, renovacion: PUNTOS.renovacion, niveles: [...NIVELES].reverse() } };
+  return { ok: true, excluido: cfg.excluidos.includes(sn), inicio: cfg.inicio, mes, puntos: actual.puntos, nivel: actual.nivel, nivelPuntos: actual.nivelPuntos, cortesia: actual.cortesia, venceCanje: venceCanje(mes), siguiente: siguienteNivel(actual.puntos), ventasNuevas: actual.ventasNuevas, renovaciones: actual.renovaciones, meses: meses.slice(0, 12), movimientos: recientes, reglas: { ventaNueva: PUNTOS.venta_nueva, renovacion: PUNTOS.renovacion, niveles: [...NIVELES].reverse() } };
 }
 
 async function rankingMes(db, mes = mesHN()) {
@@ -132,4 +163,4 @@ async function rankingMes(db, mes = mesHN()) {
 const claveCompra = (id) => `compra_${id}`;
 const claveRenovacion = (id) => `renov_${id}`;
 
-module.exports = { EXCLUIDOS_BASE, normSocio, PUNTOS, NIVELES, mesHN, nivelDe, siguienteNivel, unidadesCompra, config, otorgar, revertir, agrupar, resumenSocio, rankingMes, claveCompra, claveRenovacion, COL_MOV };
+module.exports = { CORTESIAS_BASE, MESES_CANJE, sumarMes, venceCanje, mesesCanjeables, cortesiaDe, vendioEnMes, mayorNivel, EXCLUIDOS_BASE, normSocio, PUNTOS, NIVELES, mesHN, nivelDe, siguienteNivel, unidadesCompra, config, otorgar, revertir, agrupar, resumenSocio, rankingMes, claveCompra, claveRenovacion, COL_MOV };

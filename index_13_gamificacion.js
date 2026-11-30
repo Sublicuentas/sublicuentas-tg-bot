@@ -218,7 +218,7 @@ module.exports = function mountGamificacion(app) {
     try {
       const caps = await liveCaps(req.rev);
       if (!caps.recompensas) return res.status(403).json({ error: "sin_permiso_recompensas" });
-      const r = await RSP.solicitar(db, { socio: req.rev.nombre || req.rev.nombre_norm, socioNorm: req.rev.nombre_norm || req.rev.nombre, recompensaId: req.body?.recompensaId });
+      const r = await RSP.solicitar(db, { socio: req.rev.nombre || req.rev.nombre_norm, socioNorm: req.rev.nombre_norm || req.rev.nombre, recompensaId: req.body?.recompensaId, mes: /^\d{4}-\d{2}$/.test(String(req.body?.mes || "")) ? String(req.body.mes) : undefined });
       if (r.ok && bot && SUPER_ADMIN) bot.sendMessage(SUPER_ADMIN, `🎁 RECOMPENSA SUBLIPOINTS\nSocio: ${req.rev.nombre || req.rev.nombre_norm}\nNivel: ${r.solicitud.nivel} · ${r.solicitud.mes}\nPremio: ${r.solicitud.recompensa}\nEstado: pendiente de aprobación\nAprobar en Sublichat › Revendedores › Recompensas`).catch(() => {});
       res.status(r.status || 200).json(r);
     } catch (e) { console.error("rev/recompensas-sp/solicitar", e); res.status(e.status || 500).json({ error: e.status ? e.message : "server" }); }

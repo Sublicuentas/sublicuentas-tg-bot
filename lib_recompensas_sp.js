@@ -60,41 +60,57 @@ function textoDuracion(item) {
   return `${item.modalidad}${item.duracion ? ` · ${item.duracion}` : " · duración por definir"}${plan}`;
 }
 
-/** Vista del socio: resumen del mes + catálogo con estado de cada premio + su solicitud del mes + historial. */
-async function vistaSocio(db, socioNorm) {
-  const sn = SP.normSocio(socioNorm);
-  const [resumen, cat, solSnap, saldoPromo] = await Promise.all([SP.resumenSocio(db, sn), catalogo(db), db.collection(COL_SOL).where("socio_norm", "==", sn).get(), saldoPromocional(db, sn)]);
-  const solicitudes = solSnap.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => ms(b.createdAt) - ms(a.createdAt));
-  const delMes = solicitudes.find((s) => s.programa === "sublipoints" && s.mes === resumen.mes && s.estado !== "rechazada") || null;
-  const items = cat.map((it) => {
-    let estado = "bloqueado", motivo = `Se desbloquea con ${it.nivel} (${{ Diamante: "10", Leyenda: "25", Inmortal: "50" }[it.nivel]} puntos este mes)`;
+/** Premios con su estado para UN mes (el actual o uno que todavía se puede canjear). */
+function itemsPara(resumen, delMes, cat, esActual) {
+  const ese = esActual ? "este mes" : `en ${resumen.mes}`;
+  return cat.map((it) => {
+    let estado = "bloqueado", motivo = `Se desbloquea con ${it.nivel} (${{ Diamante: "10", Leyenda: "25", Inmortal: "50" }[it.nivel]} puntos ${ese})`;
     if (resumen.excluido) motivo = "Las cuentas de Sublicuentas y Relojes no participan";
-    else if (delMes) { estado = delMes.recompensaId === it.id ? "solicitado" : "bloqueado"; motivo = delMes.recompensaId === it.id ? ESTADOS[delMes.estado] || delMes.estado : "Ya eligió su recompensa de este mes"; }
+    else if (delMes) { estado = delMes.recompensaId === it.id ? "solicitado" : "bloqueado"; motivo = delMes.recompensaId === it.id ? ESTADOS[delMes.estado] || delMes.estado : `Ya eligió su recompensa ${esActual ? "de este mes" : "de ese mes"}`; }
     else if (agotado(it)) { estado = "agotado"; motivo = "Sin disponibilidad por ahora"; }
-    else if (resumen.nivel === it.nivel) { estado = "disponible"; motivo = "Puede elegirla este mes"; }
-    else if (NIVEL_ORDEN[resumen.nivel] > NIVEL_ORDEN[it.nivel]) motivo = `Este mes le corresponde un premio ${resumen.nivel}`;
+    else if (resumen.nivel === it.nivel) { estado = "disponible"; motivo = `Puede elegirla hasta el ${resumen.venceCanje.split("-").reverse().join("/")}`; }
+    else if (NIVEL_ORDEN[resumen.nivel] > NIVEL_ORDEN[it.nivel]) motivo = `${esActual ? "Este mes" : "Ese mes"} le corresponde un premio ${resumen.nivel}`;
     return { id: it.id, nivel: it.nivel, nombre: it.nombre, detalle: textoDuracion(it), tipo: it.tipo, estado, motivo };
   });
-  return { ok: true, resumen, items, solicitudMes: delMes ? publica(delMes) : null, solicitudes: solicitudes.slice(0, 24).map(publica), saldoPromocional: saldoPromo };
 }
+
+/** Vista del socio: resumen del mes + catálogo con estado de cada premio + su solicitud del mes + historial.
+ *  R233 · «pendientes»: meses anteriores cuyo premio todavía se puede canjear (2 meses de plazo). */
+async function vistaSocio(db, socioNorm) {
+  const sn = SP.normSocio(socioNorm);
+  const [mesAct, mesAnt] = SP.mesesCanjeables(SP.mesHN());
+  const [resumen, resAnt, cat, solSnap, saldoPromo] = await Promise.all([SP.resumenSocio(db, sn, mesAct), SP.resumenSocio(db, sn, mesAnt), catalogo(db), db.collection(COL_SOL).where("socio_norm", "==", sn).get(), saldoPromocional(db, sn)]);
+  const solicitudes = solicitudes0(solSnap);
+  const vivaDe = (mes) => solicitudes.find((s) => s.programa === "sublipoints" && s.mes === mes && s.estado !== "rechazada") || null;
+  const delMes = vivaDe(mesAct);
+  const items = itemsPara(resumen, delMes, cat, true);
+  const pendientes = [];
+  if (!resAnt.excluido && resAnt.nivel !== "Sin nivel" && !vivaDe(mesAnt)) pendientes.push({ mes: mesAnt, nivel: resAnt.nivel, puntos: resAnt.puntos, cortesia: resAnt.cortesia || null, venceCanje: resAnt.venceCanje, items: itemsPara(resAnt, null, cat, false) });
+  return { ok: true, resumen, items, solicitudMes: delMes ? publica(delMes) : null, pendientes, solicitudes: solicitudes.slice(0, 24).map(publica), saldoPromocional: saldoPromo };
+}
+const solicitudes0 = (snap) => snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => ms(b.createdAt) - ms(a.createdAt));
 function publica(s) {
   return { id: s.id, programa: s.programa || "anterior", mes: s.mes || "", nivel: s.nivel || "", recompensa: s.recompensa || "", recompensaId: s.recompensaId || "", estado: s.estado || "pendiente", estadoTexto: ESTADOS[s.estado] || s.estado || "Pendiente", motivo: s.motivoRechazo || "", nota: s.notaSocio || "", fecha: new Date(ms(s.createdAt) || Date.now()).toISOString() };
 }
 
 /** El socio elige un premio. Una sola vez por mes (clave única). */
-async function solicitar(db, { socio, socioNorm, recompensaId }) {
+async function solicitar(db, { socio, socioNorm, recompensaId, mes }) {
   const sn = SP.normSocio(socioNorm || socio);
-  const [resumen, cat] = await Promise.all([SP.resumenSocio(db, sn), catalogo(db)]);
+  // R233 · Se puede pedir el premio del mes actual o del anterior (2 meses de plazo). Nada más atrás.
+  const canjeables = SP.mesesCanjeables(SP.mesHN());
+  const mesPedido = mes ? String(mes) : canjeables[0];
+  if (!canjeables.includes(mesPedido)) return { status: 409, error: "fuera_de_plazo", detail: "El plazo para canjear ese mes ya pasó." };
+  const [resumen, cat] = await Promise.all([SP.resumenSocio(db, sn, mesPedido), catalogo(db)]);
   if (resumen.excluido) return { status: 403, error: "no_participa" };
   const item = cat.find((x) => x.id === String(recompensaId || ""));
   if (!item) return { status: 400, error: "recompensa_no_existe" };
-  if (resumen.nivel === "Sin nivel") return { status: 409, error: "sin_nivel", detail: "Necesita al menos 10 puntos este mes." };
-  if (item.nivel !== resumen.nivel) return { status: 409, error: "nivel_no_corresponde", detail: `Este mes le corresponde elegir un premio ${resumen.nivel}.` };
+  if (resumen.nivel === "Sin nivel") return { status: 409, error: "sin_nivel", detail: "Necesita al menos 10 puntos ese mes." };
+  if (item.nivel !== resumen.nivel) return { status: 409, error: "nivel_no_corresponde", detail: `Ese mes le corresponde elegir un premio ${resumen.nivel}.` };
   if (agotado(item)) return { status: 409, error: "agotado" };
   const id = `sp_${sn.replace(/[^a-z0-9]+/g, "_")}_${resumen.mes}`;
   const ref = db.collection(COL_SOL).doc(id);
   const ahora = new Date();
-  const doc = { programa: "sublipoints", socio: limpiar(socio || sn, 80), socio_norm: sn, mes: resumen.mes, nivel: resumen.nivel, puntos: resumen.puntos, recompensaId: item.id, recompensa: item.nombre, detalle: textoDuracion(item), tipo: item.tipo, estado: "pendiente_aprobacion", historial: [{ estado: "pendiente_aprobacion", por: "socio", at: ahora.toISOString() }], createdAt: ahora };
+  const doc = { programa: "sublipoints", socio: limpiar(socio || sn, 80), socio_norm: sn, mes: resumen.mes, nivel: resumen.nivel, puntos: resumen.puntos, ...(resumen.cortesia ? { cortesia: resumen.cortesia.motivo } : {}), recompensaId: item.id, recompensa: item.nombre, detalle: textoDuracion(item), tipo: item.tipo, estado: "pendiente_aprobacion", historial: [{ estado: "pendiente_aprobacion", por: "socio", at: ahora.toISOString() }], createdAt: ahora };
   try { await ref.create(doc); }
   catch (e) {
     if (!esYaExiste(e)) throw e;
