@@ -1,4 +1,4 @@
-// lib_alianza_api.js · COPIA FIEL de Sublichat HQ api/alianza.js (R222). Misma lógica en Web, APK y bot: no editar aquí sin copiar allá.
+// lib_alianza_api.js · COPIA FIEL de Sublichat HQ api/alianza.js (R223). Misma lógica en Web, APK y bot: no editar aquí sin copiar allá.
 // api/alianza.js · R213 — ETAPA B (Publinexthn): ÚNICA puerta de datos de una alianza. POST { accion, ... }.
 // --------------------------------------------------------------------------------------------------------------
 // · Diana (rol alianza_publinexthn) entra con el token «alz1.…» de api/_alianza-sesion.js. Ve y escribe SOLO lo de
@@ -912,42 +912,42 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
     avisos: (p.avisos || []).filter((x) => !/^Sin costo real/.test(x.texto)).slice(0, 200), /* el costo lo pone Sublicuentas: lo importado no se liquida */ muestra: p.servicios.slice(0, 20).map((s) => ({ fila: s.fila, cliente: (p.personas.find((x) => x.clave === s.persona) || {}).nombre, servicio: s.servicio, precio: s.precioCentavos == null ? null : L(s.precioCentavos), vence: s.vence, cuenta: refCuenta(s.cuenta) })) });
 
   if (accion === 'importar_previa') {
-    const bloqueo = soloAlianza(); if (bloqueo) return bloqueo;
+    const aid = alianzaDe(); if (!ALZ.MARCAS[aid]) return no(400, 'Falta alianza.'); // R223 · Diana o Sublicuentas (por ella)
     if (!filasOk(b.filas)) return no(400, 'Archivo no válido o muy grande (máximo 2,000 filas).');
-    const ex = await existentesImport(actor.allianceId);
-    return ok(resumenPrevia(M.previaImportacion(b.filas, { allianceId: actor.allianceId, existentes: ex.claves })));
+    const ex = await existentesImport(aid);
+    return ok(resumenPrevia(M.previaImportacion(b.filas, { allianceId: aid, existentes: ex.claves })));
   }
 
   if (accion === 'importar_confirmar') {
-    const bloqueo = soloAlianza(); if (bloqueo) return bloqueo;
+    const aid = alianzaDe(); if (!ALZ.MARCAS[aid]) return no(400, 'Falta alianza.'); // R223 · Diana o Sublicuentas (por ella)
     if (!filasOk(b.filas)) return no(400, 'Archivo no válido.');
-    const ex = await existentesImport(actor.allianceId);
-    const p = M.previaImportacion(b.filas, { allianceId: actor.allianceId, existentes: ex.claves });
-    const loteRef = db.collection(C.LOT).doc(`${actor.allianceId}_${idSeguro(b.loteId) || 'x'}`);
+    const ex = await existentesImport(aid);
+    const p = M.previaImportacion(b.filas, { allianceId: aid, existentes: ex.claves });
+    const loteRef = db.collection(C.LOT).doc(`${aid}_${idSeguro(b.loteId) || 'x'}`);
     const previo = await loteRef.get();
     if (previo.exists) return ok({ duplicado: true, ...(previo.data() || {}).resumen });
     if (!p.listo) return no(409, `Corrija los errores antes de importar (${p.errores}).`);
     if (p.loteId !== b.loteId) return no(409, 'El archivo cambió desde la vista previa. Vuelva a revisarlo.');
     const norm = (s) => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
     const porNombre = new Map(ex.cl.map((c) => [norm(c.nombre), c]));
-    const alzRef = db.collection(C.ALZ).doc(actor.allianceId);
+    const alzRef = db.collection(C.ALZ).doc(aid);
     let creados = 0, reutilizados = 0;
     const plan = p.personas.map((per) => ({ per, existente: porNombre.get(norm(per.nombre)) || null, servicios: p.servicios.filter((s) => s.persona === per.clave) }));
     for (let i = 0; i < plan.length; i += 150) { // por tandas (límite de escrituras por transacción)
       const tanda = plan.slice(i, i + 150);
       await db.runTransaction(async (tx) => {
         const a = await tx.get(alzRef); let n = Number(((a.exists && a.data()) || {}).contadorClientes || 0);
-        const prefijo = (ALZ.MARCAS[actor.allianceId] || {}).prefijo || 'ALZ';
+        const prefijo = (ALZ.MARCAS[aid] || {}).prefijo || 'ALZ';
         for (const x of tanda) {
           const svs = x.servicios.map((s) => ({ compraId: `imp-${p.loteId}-${s.fila}`, plataforma: canonPlat(s.servicio) || s.servicio, plataformaNombre: s.servicio, fechaRenovacion: s.vence ? dmy(s.vence) : '', cuentaRef: refCuenta(s.cuenta), perfil: s.perfil || '', precioReferenciaCentavos: s.precioCentavos, loteId: p.loteId, claveImport: huellaImport(s.clave), importadoAt: ahora }));
           if (x.existente) { tx.set(x.existente.ref, { servicios: [...(x.existente.servicios || []), ...svs], actualizadoAt: ahora }, { merge: true }); reutilizados++; }
-          else { n += 1; tx.set(db.collection(C.CLI).doc(), { codigo: `${prefijo}-${String(n).padStart(4, '0')}`, codigoAnterior: x.per.codigo || '', allianceId: actor.allianceId, nombre: x.per.nombre, telefono: '', notas: '', estado: 'activo', servicios: svs, creadoAt: ahora, creadoPor: actor.usuario, creadoPorLote: p.loteId }); creados++; }
+          else { n += 1; tx.set(db.collection(C.CLI).doc(), { codigo: `${prefijo}-${String(n).padStart(4, '0')}`, codigoAnterior: x.per.codigo || '', allianceId: aid, nombre: x.per.nombre, telefono: '', notas: '', estado: 'activo', servicios: svs, creadoAt: ahora, creadoPor: actor.usuario, creadoPorLote: p.loteId }); creados++; }
         }
         tx.set(alzRef, { contadorClientes: n }, { merge: true });
       });
     }
     const resumen = { clientesNuevos: creados, clientesExistentes: reutilizados, servicios: p.servicios.length, omitidas: p.omitidas || 0 };
-    await db.runTransaction(async (tx) => { tx.set(loteRef, { allianceId: actor.allianceId, loteId: p.loteId, estado: 'aplicado', resumen, creadoAt: ahora, creadoPor: actor.usuario }); auditar(tx, db, actor, { accion: 'importar_confirmar', objetivo: loteRef.path || `${C.LOT}/${loteRef.id}`, despues: resumen }, ahora); });
+    await db.runTransaction(async (tx) => { tx.set(loteRef, { allianceId: aid, loteId: p.loteId, estado: 'aplicado', resumen, creadoAt: ahora, creadoPor: actor.usuario }); auditar(tx, db, actor, { allianceId: aid, accion: 'importar_confirmar', objetivo: loteRef.path || `${C.LOT}/${loteRef.id}`, despues: resumen }, ahora); });
     return ok({ duplicado: false, loteId: p.loteId, ...resumen });
   }
 
@@ -959,14 +959,14 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
   }
 
   if (accion === 'importar_revertir') {
-    const bloqueo = soloAlianza(); if (bloqueo) return bloqueo;
-    const loteRef = db.collection(C.LOT).doc(`${actor.allianceId}_${idSeguro(b.loteId) || 'x'}`); const ls = await loteRef.get();
+    const aid = alianzaDe(); if (!ALZ.MARCAS[aid]) return no(400, 'Falta alianza.'); // R223 · Diana o Sublicuentas (por ella)
+    const loteRef = db.collection(C.LOT).doc(`${aid}_${idSeguro(b.loteId) || 'x'}`); const ls = await loteRef.get();
     if (!ls.exists) return no(404, 'No existe.');
     if ((ls.data() || {}).estado === 'revertido') return ok({ duplicado: true });
     const motivo = txt(b.motivo, 200); if (!motivo) return no(400, 'Escriba el motivo.');
     const lote = (ls.data() || {}).loteId;
-    const ex = await existentesImport(actor.allianceId);
-    const cobros = await leerCobros(actor.allianceId);
+    const ex = await existentesImport(aid);
+    const cobros = await leerCobros(aid);
     let quitados = 0, inactivos = 0;
     const tocar = ex.cl.filter((c) => (c.servicios || []).some((s) => s.loteId === lote));
     for (let i = 0; i < tocar.length; i += 150) {
@@ -979,7 +979,7 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
         }
       });
     }
-    await db.runTransaction(async (tx) => { tx.set(loteRef, { estado: 'revertido', revertido: { motivo, por: actor.usuario, at: ahora, serviciosQuitados: quitados, clientesInactivos: inactivos } }, { merge: true }); auditar(tx, db, actor, { accion: 'importar_revertir', objetivo: `${C.LOT}/${loteRef.id}`, motivo, despues: { serviciosQuitados: quitados, clientesInactivos: inactivos } }, ahora); });
+    await db.runTransaction(async (tx) => { tx.set(loteRef, { estado: 'revertido', revertido: { motivo, por: actor.usuario, at: ahora, serviciosQuitados: quitados, clientesInactivos: inactivos } }, { merge: true }); auditar(tx, db, actor, { allianceId: aid, accion: 'importar_revertir', objetivo: `${C.LOT}/${loteRef.id}`, motivo, despues: { serviciosQuitados: quitados, clientesInactivos: inactivos } }, ahora); });
     return ok({ serviciosQuitados: quitados, clientesInactivos: inactivos });
   }
 
