@@ -603,9 +603,13 @@ app.get("/rev/metricas", revAuth, async (req, res) => {
     const live = await revLiveProfile(req.rev);
     const socioNorm = revNormKey(live.nombre_norm || live.nombre || "");
     const aliases = socioNorm === "geisell" ? ["geisell", "geissel"] : [socioNorm];
+    // R234 · Solo los campos que se usan: las renovaciones guardan la foto del comprobante (hasta ~850 KB cada una) y
+    // bajarlas todas hacía que «Mis ventas» tardara más de 12 s y se quedara en gris.
+    const CAMPOS = ["createdAt", "fecha", "ts", "monto", "servicio", "estado"];
+    const soloCampos = (q) => (typeof q.select === "function" ? q.select(...CAMPOS) : q);
     const [compraSnaps, renovSnaps] = await Promise.all([
-      Promise.all(aliases.map((a) => db.collection("compras").where("socio_norm", "==", a).get())),
-      Promise.all(aliases.map((a) => db.collection("renovaciones").where("socio_norm", "==", a).get())),
+      Promise.all(aliases.map((a) => soloCampos(db.collection("compras").where("socio_norm", "==", a)).get())),
+      Promise.all(aliases.map((a) => soloCampos(db.collection("renovaciones").where("socio_norm", "==", a)).get())),
     ]);
     const dedupe = (snaps) => { const m=new Map(); snaps.forEach(snap=>snap.docs.forEach(d=>m.set(d.id,{id:d.id,...d.data()}))); return [...m.values()]; };
     const compras = dedupe(compraSnaps), renovaciones = dedupe(renovSnaps);
