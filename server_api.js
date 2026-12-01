@@ -613,13 +613,13 @@ app.get("/rev/metricas", revAuth, async (req, res) => {
     ]);
     const dedupe = (snaps) => { const m=new Map(); snaps.forEach(snap=>snap.docs.forEach(d=>m.set(d.id,{id:d.id,...d.data()}))); return [...m.values()]; };
     const compras = dedupe(compraSnaps), renovaciones = dedupe(renovSnaps);
-    const now = new Date();
-    let start = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
-    let end = new Date(now.getFullYear(), now.getMonth()+1, 1).getTime();
-    // R185 · ?periodo=YYYY-MM (Metas del mes por mes y año). Misma convención de fechas que el mes actual.
+    // R234 · El mes se cuenta en hora de Honduras (UTC−6). Antes se usaba la hora del servidor (UTC): desde las 6 p. m.
+    // del último día el servidor ya estaba en el mes siguiente y «Mis ventas» del mes actual se quedaba vacía.
+    const HN = 6 * 3600000, hn = new Date(Date.now() - HN);
     const perPedido = require("./lib_portal_socios").periodoValido(req.query.periodo);
-    let periodo = `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,"0")}`;
-    if (perPedido) { const r = require("./lib_portal_socios").rangoMesServidor(perPedido); start = r.desde; end = r.hasta; periodo = perPedido.txt; }
+    const y = perPedido ? perPedido.y : hn.getUTCFullYear(), mm = perPedido ? perPedido.m : hn.getUTCMonth() + 1;
+    const start = Date.UTC(y, mm - 1, 1) + HN, end = Date.UTC(y, mm, 1) + HN;
+    const periodo = `${y}-${String(mm).padStart(2, "0")}`;
     const enMes = (x) => { const t=revDateMs(x.createdAt || x.fecha || x.ts); return t>=start && t<end; };
     const ops = [
       ...compras.filter(enMes).map(x=>({...x,_tipo:"compra"})),
