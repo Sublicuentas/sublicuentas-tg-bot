@@ -48,7 +48,7 @@ test("T01/T02 · /spotify muestra las madres reales con 4/5 (ya no 0/0) y la cue
   for (const n of [1, 2, 3, 4]) assert.match(v, new RegExp(`${n}\\. invitado${n}@ejemplo\\.test`));
   assert.match(v, /5\. — LIBRE/);
   assert.doesNotMatch(v, /Clave|clave/);
-  assert.deepEqual(botones(enviados.at(-1)).map((b) => b.text), ["➕ Añadir correo invitado", "🗑 Eliminar correo", "⬅️ Volver"]); // R196p
+  assert.deepEqual(botones(enviados.at(-1)).map((b) => b.text), ["➕ Añadir correo invitado", "🗑 Eliminar correo", "🗑 Eliminar cuenta madre", "⬅️ Volver"]); // R196p · R260
   // Bodega (inventario) refleja lo mismo: 4 ocupados
   const inv = (await db.collection("inventario").doc(S.idBodega(f1.id)).get()).data();
   assert.deepEqual([inv.ocupados, inv.disponibles], [4, 1]);
@@ -129,7 +129,7 @@ test("T06/T07 · «No renovó» saca SOLO ese correo (5/5 → 4/5) y deja «Falt
   assert.equal((await db.collection("inventario").doc(S.idBodega(f1.id)).get()).data().ocupados, 4);
   await M.verCuenta(9, f1.id);
   assert.match(enviados.at(-1).text, /Invitados: 4\/5/); assert.match(enviados.at(-1).text, /2\. — LIBRE/);
-  assert.match(enviados.at(-1).text, /Falta quitar en la app de Spotify[\s\S]*invitado2@ejemplo\.test · No renovó/);
+  assert.doesNotMatch(enviados.at(-1).text, /Falta quitar|invitado2@ejemplo\.test/); // R260 · sin la leyenda
   assert.deepEqual(botones(enviados.at(-1)).map((b) => b.text), ["➕ Añadir correo invitado", "⬅️ Volver"]);
   if (process.env.CAP_OUT) fs.writeFileSync(path.join(process.env.CAP_OUT, "conversacion-no-renovo.json"), JSON.stringify([{ de: "op", texto: "[SP-001 · 4/5]  (después de «No renovó» en la ficha de Olvin)" }, { de: "bot", texto: enviados.at(-1).text, botones: [["➕ Añadir correo invitado"], ["⬅️ Volver"]] }], null, 1));
   // otra ficha con el mismo correo NO saca a quien sí paga
@@ -153,7 +153,7 @@ test("T09 · sin Mover, Desvincular, listas de fichas, clave ni «Añadir varias
   const { M, S, db, enviados } = cargar(); const { f1 } = await escenario(db, S);
   await M.tryMensaje(m("/spotifyf"), SUBLI); await M.tryCallback(q(`spf:f:${f1.id}`), SUBLI); await M.tryCallback(q(`spf:a:${f1.id}`), SUBLI);
   const todo = enviados.map((e) => e.text + " " + botones(e).map((b) => b.text).join(" ")).join("\n");
-  assert.doesNotMatch(todo, /Mover|Desvincular|fichas Spotify sin cuenta|Ver clave|Guardar clave|Editar correo|Eliminar cuenta|Añadir varias|Buscar/);
+  assert.doesNotMatch(todo, /Mover|Desvincular|fichas Spotify sin cuenta|Ver clave|Guardar clave|Editar correo|Eliminar cuenta(?! madre)|Añadir varias|Buscar/);
   const fuente = R("index_38_spotify_familias.js");
   assert.doesNotMatch(fuente, /S\.moverInvitado|S\.desvincular|opcionesFichas|leerClaveMadre/);
   const antes = JSON.stringify((await db.collection("spotify_familias").doc(f1.id).get()).data());

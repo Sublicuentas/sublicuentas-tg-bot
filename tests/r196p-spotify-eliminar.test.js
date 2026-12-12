@@ -32,7 +32,7 @@ test("T01/T02/T03 · 5/5 muestra «Eliminar correo»; cancelar deja 5/5; confirm
   const { M, S, db, enviados } = cargar(); const { f, g } = await llena(db, S);
   anotar("op", "[SP-001 · 5/5]"); await M.tryCallback(q(`spf:f:${f.id}`), SUBLI); anotar("bot", enviados.at(-1));
   assert.match(enviados.at(-1).text, /Invitados: 5\/5/);
-  assert.deepEqual(botones(enviados.at(-1)).map((b) => b.text), ["🗑 Eliminar correo", "⬅️ Volver"]);
+  assert.deepEqual(botones(enviados.at(-1)).map((b) => b.text), ["🗑 Eliminar correo", "🗑 Eliminar cuenta madre", "⬅️ Volver"]);
   // lista de ESA familia, del 1 al 5 (nada de otras fichas ni de SP-002)
   anotar("op", "[🗑 Eliminar correo]"); await M.tryCallback(q(`spf:e:${f.id}`), SUBLI); anotar("bot", enviados.at(-1));
   assert.deepEqual(botones(enviados.at(-1)).map((b) => b.text), ["1. invitado1@ejemplo.test", "2. invitado2@ejemplo.test", "3. invitado3@ejemplo.test", "4. invitado4@ejemplo.test", "5. invitado5@ejemplo.test", "✖️ Cancelar"]);
@@ -46,9 +46,9 @@ test("T01/T02/T03 · 5/5 muestra «Eliminar correo»; cancelar deja 5/5; confirm
   anotar("op", "[5. invitado5@ejemplo.test]"); await M.tryCallback(q(`spf:ep:${f.id}:5`), SUBLI); anotar("bot", enviados.at(-1));
   const ok = botones(enviados.at(-1))[0].callback_data;
   anotar("op", "[✅ Confirmar]"); await M.tryCallback(q(ok), SUBLI); anotar("bot", enviados.at(-2)); anotar("bot", enviados.at(-1));
-  assert.match(enviados.at(-2).text, /^✅ Correo eliminado de SP-001\. Espacios ocupados: 4\/5\nFalta quitarlo en la app de Spotify/);
+  assert.match(enviados.at(-2).text, /^✅ Correo eliminado de SP-001\. Espacios ocupados: 4\/5$/);
   assert.match(enviados.at(-1).text, /Invitados: 4\/5[\s\S]*4\. invitado4@ejemplo\.test\n5\. — LIBRE/);
-  assert.deepEqual(botones(enviados.at(-1)).map((b) => b.text), ["➕ Añadir correo invitado", "🗑 Eliminar correo", "⬅️ Volver"]);
+  assert.deepEqual(botones(enviados.at(-1)).map((b) => b.text), ["➕ Añadir correo invitado", "🗑 Eliminar correo", "🗑 Eliminar cuenta madre", "⬅️ Volver"]);
   const fam = await S.leerFamilia(db, f.id);
   assert.equal(fam.ocupados, 4); assert.equal(fam.madreCorreo, "madre1@ejemplo.test");
   assert.deepEqual(fam.miembros.filter((m) => m.estado === "activo").map((m) => m.posicion), [1, 2, 3, 4], "los demás no se mueven");
