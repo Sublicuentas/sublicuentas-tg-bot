@@ -43,13 +43,11 @@ function renglones(f) {
   const cap = Number(f.capacidad || 5);
   const enPos = (n) => act.find((m) => Number(m.posicion) === n);
   const sinPos = act.filter((m) => !(Number(m.posicion) >= 1 && Number(m.posicion) <= cap));
-  return Array.from({ length: cap }, (_, i) => { const m = enPos(i + 1) || sinPos.shift(); return m ? `${i + 1}. ${esc(m.correo)}${m.retiroPendiente ? " · ⏳ quitar en Spotify" : ""}` : `${i + 1}. — LIBRE`; });
+  return Array.from({ length: cap }, (_, i) => { const m = enPos(i + 1) || sinPos.shift(); return m ? `${i + 1}. ${esc(m.correo)}` : `${i + 1}. — LIBRE`; });
 }
 function textoFamilia(f) {
-  const lineas = [`🎵 <b>Cuenta ${esc(f.codigo)}</b>`, `Madre: ${esc(f.madreCorreo)}`, `Invitados: ${f.ocupados}/${f.capacidad}`, ...renglones(f)];
-  const pend = f.pendientesSpotify || [];
-  if (pend.length) lineas.push("", "⚠️ <b>Falta quitar en la app de Spotify</b> (ya no ocupan espacio):", ...pend.slice(0, 5).map((p) => `• ${esc(p.correo)} · ${esc(MOTIVO[p.motivo] || p.motivo || "baja")}${fechaCorta(p.at) ? ` ${fechaCorta(p.at)}` : ""}`));
-  return lineas.join("\n");
+  // R260 · sin la leyenda «Falta quitar en la app de Spotify»: el correo eliminado ya no sale aquí (queda en el historial)
+  return [`🎵 <b>Cuenta ${esc(f.codigo)}</b>`, `Madre: ${esc(f.madreCorreo)}`, `Invitados: ${f.ocupados}/${f.capacidad}`, ...renglones(f)].join("\n");
 }
 const lineaLista = (f) => `${esc(f.codigo)} · ${f.ocupados}/${f.capacidad} ocupados · ${f.libres} libre${f.libres === 1 ? "" : "s"}`;
 
@@ -74,6 +72,7 @@ async function verCuenta(chatId, familiaId, fam = null, ctx = {}) {
   const rows = [];
   if (f.libres > 0) rows.push([{ text: "➕ Añadir correo invitado", callback_data: `spf:a:${f.id}` }]);
   if (f.ocupados > 0 && puedeCrear(ctx)) rows.push([{ text: "🗑 Eliminar correo", callback_data: `spf:e:${f.id}` }]); // R196p · también con 5/5
+  if (puedeCrear(ctx)) rows.push([{ text: "🗑 Eliminar cuenta madre", callback_data: `spf:dm:${f.id}` }]); // R260 · solo Sublicuentas
   rows.push([{ text: "⬅️ Volver", callback_data: "spf:l" }]);
   return enviar(chatId, textoFamilia(f) + (f.libres > 0 ? "" : "\n\nCuenta llena (5/5)."), rows);
 }
@@ -138,8 +137,27 @@ async function tryCallback(q, ctx = {}) {
       if (!st || st.paso !== "eliminar" || st.tok !== p[2]) { await bot.sendMessage(chatId, "Eso ya se hizo o venció. Vuelva a abrir /spotify."); return true; }
       espera.delete(k);
       const r = await S.eliminarCorreo(db, { familiaId: st.familiaId, correo: st.correo, usuario: u, motivo: "manual" }); // misma función que Web/APK
-      await enviar(chatId, r.yaEstaba ? `▫️ ${esc(r.aviso)}` : `✅ Correo eliminado de ${esc(r.codigo)}. Espacios ocupados: ${r.ocupados}/${r.capacidad}\nFalta quitarlo en la app de Spotify (Sublichat no puede hacerlo).`);
+      await enviar(chatId, r.yaEstaba ? `▫️ ${esc(r.aviso)}` : `✅ Correo eliminado de ${esc(r.codigo)}. Espacios ocupados: ${r.ocupados}/${r.capacidad}`);
       return await verCuenta(chatId, st.familiaId, null, ctx), true;
+    }
+    // R260 · Eliminar cuenta madre (solo Sublicuentas): solo si no tiene invitados; queda desactivada, no se borra la historia.
+    if (p[1] === "dm" || p[1] === "dmok") {
+      if (!puedeCrear(ctx)) { await bot.sendMessage(chatId, "⛔ Solo Sublicuentas puede eliminar cuentas madre."); return true; }
+      if (p[1] === "dm") {
+        const f = await S.leerFamilia(db, p[2]); espera.delete(k);
+        if (f.ocupados > 0) { await enviar(chatId, `⛔ ${esc(f.codigo)} tiene ${f.ocupados} invitado(s). Elimine primero esos correos con «🗑 Eliminar correo»; así ningún cliente se queda sin cuenta.`, [[{ text: "⬅️ Volver", callback_data: `spf:f:${f.id}` }]]); return true; }
+        const tok = Date.now().toString(36);
+        espera.set(k, { paso: "eliminar_madre", familiaId: f.id, tok, at: Date.now() });
+        await enviar(chatId, `¿Eliminar la cuenta madre <b>${esc(f.codigo)}</b> (${esc(f.madreCorreo)})?\nDeja de salir en Spotify Familiar, Bodega, Web y APK.`, [[{ text: "✅ Confirmar", callback_data: `spf:dmok:${tok}` }, { text: "✖️ Cancelar", callback_data: `spf:f:${f.id}` }]]);
+        return true;
+      }
+      const st = espera.get(k);
+      if (!st || st.paso !== "eliminar_madre" || st.tok !== p[2]) { await bot.sendMessage(chatId, "Eso ya se hizo o venció. Vuelva a abrir /spotify."); return true; }
+      espera.delete(k);
+      const r = await S.eliminarCuenta(db, { familiaId: st.familiaId, usuario: u, confirmo: true }); // misma función que Web/APK
+      try { await S.sincronizarBodega(db, st.familiaId); } catch (_) {}
+      await enviar(chatId, r.yaEstaba ? `▫️ ${esc(r.codigo)} ya estaba eliminada.` : `✅ Cuenta madre ${esc(r.codigo)} eliminada (${esc(r.madreCorreo)}).`);
+      return await lista(chatId, ctx), true;
     }
     // Botones de mensajes viejos (Mover, Desvincular, lista de fichas, clave, editar, eliminar…): ya no existen.
     await enviar(chatId, "Esa opción ya no existe. Los espacios se liberan solos con «No renovó» en la ficha.", [[{ text: "🎵 Ver familias", callback_data: "spf:l" }]]);
