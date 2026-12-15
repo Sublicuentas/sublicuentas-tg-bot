@@ -14,6 +14,18 @@ const CANTIDADES = new Set([...Array.from({ length: 20 }, (_, i) => i + 1), 25, 
 const DISPOSITIVOS = { tv: "📺 TV", celular: "📱 Celular", tablet: "📱 Tableta", tableta: "📱 Tableta", computadora: "💻 Computadora" };
 const MARCAS_TV = { samsung: "Samsung", lg: "LG", tcl: "TCL", roku: "Roku TV", android_tv: "Android TV / Google TV", fire_tv: "Fire TV", otro: "Otra" };
 const MODALIDADES = ["perfil", "correo", "cuenta_completa", "tv_digital", "licencia", "detalle", "acceso"];
+// R266 · Pagar 1, 2 o varios meses de un servicio mensual (perfil, invitación, acceso, TV digital, cuenta completa).
+// Licencias, recargas y productos que ya traen otro período («3 meses», «1 año», activación) quedan en 1.
+const MESES = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+function mesesPermitido({ modalidad: m = "", sub = "", nombre = "", precio = null } = {}) {
+  if (precio === null || precio === undefined || !["perfil", "correo", "acceso", "tv_digital", "cuenta_completa"].includes(m)) return false;
+  const t = norm(`${sub} ${nombre}`);
+  if (/\b(anual|ano|anos|activacion|serial|licencia|vitalicio)\b/.test(t)) return false;
+  const per = t.match(/\b(\d+)\s*mes(es)?\b/);
+  return !per || Number(per[1]) === 1;
+}
+function mesesValido(v, permitido = true) { const n = Math.floor(Number(v)); return permitido && MESES.includes(n) ? n : 1; }
+const txtMeses = (n) => `${n} ${Number(n) === 1 ? "mes" : "meses"}`;
 
 // Misma regla que assets/socios-2026.js (sxModalidad). Metadatos primero; el nombre solo para catálogos viejos.
 function modalidad(it = {}, categoria = "") {
@@ -111,8 +123,8 @@ function validarPrincipal(principal = {}) {
 
 // Descuento vigente (sin cambios): L10 por unidad adicional con precio, máximo L40.
 function totales(lineas = []) {
-  const subtotal = lineas.reduce((a, l) => a + (l.precio !== null ? Number(l.precio || 0) * (l.cantidad || 1) : 0), 0);
-  const conPrecio = lineas.reduce((a, l) => a + (l.precio !== null ? (l.cantidad || 1) : 0), 0);
+  const subtotal = lineas.reduce((a, l) => a + (l.precio !== null ? Number(l.precio || 0) * (l.cantidad || 1) * (l.meses || 1) : 0), 0); // R266 · × meses
+  const conPrecio = lineas.reduce((a, l) => a + (l.precio !== null ? (l.cantidad || 1) : 0), 0); // el descuento combo cuenta servicios, no meses
   const descuento = Math.min(Math.max(conPrecio - 1, 0), 4) * 10;
   return { subtotal, conPrecio, descuento, total: Math.max(0, subtotal - descuento), hayComision: lineas.some((l) => l.precio === null) };
 }
@@ -134,7 +146,8 @@ function stockInsuficiente(doc = {}, pedidas = 1) {
 // Líneas del aviso a Telegram: destinatario por renglón + sus datos + notas.
 function lineasTelegram(productos = [], principalNombre = "") {
   return productos.flatMap((p, i) => {
-    const precio = p.precioCatalogo === null ? "Por comisión" : `L${p.precioCatalogo}${(p.cantidad || 1) > 1 ? ` × ${p.cantidad}` : ""}`;
+    const precio = p.precioCatalogo === null ? "Por comisión" : `L${p.precioCatalogo}${(p.cantidad || 1) > 1 ? ` × ${p.cantidad}` : ""}${(p.meses || 1) > 1 ? ` × ${txtMeses(p.meses)} = L${Number(p.precioCatalogo) * (p.cantidad || 1) * p.meses}` : ""}`;
+    const periodo = (p.meses || 1) > 1 ? [`📅 Paga ${txtMeses(p.meses)}: la fecha de renovación va a ${txtMeses(p.meses)} desde la entrega`] : [];
     const datos = [];
     const destino = p.clienteNombre || p.nombreCliente || "";
     if (destino && (p.destinatario?.tipo === "otro" || !principalNombre)) datos.push(`Para: ${destino}${p.destinatario?.tipo === "otro" ? " (otro cliente)" : ""}`);
@@ -145,7 +158,7 @@ function lineasTelegram(productos = [], principalNombre = "") {
     if (p.correo) datos.push(`Correo: ${p.correo}`);
     if (p.detalleServicio) datos.push(`${p.datoRequerido || "Detalle"}: ${p.detalleServicio}`);
     if (p.notas) datos.push(`Nota: ${p.notas}`);
-    return [`${i + 1}) ${p.servicio} — ${precio}`, ...datos.slice(0, 5).map((x) => `   • ${clean(x, 150)}`)];
+    return [`${i + 1}) ${p.servicio} — ${precio}`, ...periodo.map((x) => `   • ${x}`), ...datos.slice(0, 5).map((x) => `   • ${clean(x, 150)}`)];
   });
 }
 
@@ -178,7 +191,7 @@ function pedidoPublico(id, x = {}) {
     clientePrincipal: x.clientePrincipal || (x.cliente ? { nombre: x.clienteNombre || x.cliente, apellido: x.clienteApellido || "", clienteId: "" } : null),
     productos: productos.map((p, i) => ({
       renglonId: p.renglonId || `r${i + 1}`, catalogId: p.catalogId || "", servicio: p.servicio || "", servicioBase: p.servicioBase || "", catalogSub: p.catalogSub || "",
-      modalidad: p.modalidad || "", cantidad: p.cantidad || 1, precioCatalogo: p.precioCatalogo === undefined ? null : p.precioCatalogo,
+      modalidad: p.modalidad || "", cantidad: p.cantidad || 1, meses: Math.max(1, Number(p.meses) || 1), precioCatalogo: p.precioCatalogo === undefined ? null : p.precioCatalogo,
       destinatario: p.destinatario || null, clienteNombre: p.clienteNombre || p.nombreCliente || p.perfil || "",
       perfil: p.perfil || "", dispositivo: p.dispositivo || "", correo: p.correo || "", marcaTv: p.marcaTv || "", modeloTv: p.modeloTv || "",
       detalleServicio: p.detalleServicio || "", datoRequerido: p.datoRequerido || "", notas: p.notas || "",
@@ -193,4 +206,4 @@ function pedidoPublico(id, x = {}) {
   };
 }
 
-module.exports = { norm, clean, EMAIL, CANTIDADES, DISPOSITIVOS, MARCAS_TV, MODALIDADES, modalidad, pideDispositivo, normalizarRenglon, validarPrincipal, totales, unidadesPorProducto, stockInsuficiente, lineasTelegram, pedidoPublico, nombreCompleto, historicoMixto, entregaResumen };
+module.exports = { MESES, mesesPermitido, mesesValido, txtMeses, norm, clean, EMAIL, CANTIDADES, DISPOSITIVOS, MARCAS_TV, MODALIDADES, modalidad, pideDispositivo, normalizarRenglon, validarPrincipal, totales, unidadesPorProducto, stockInsuficiente, lineasTelegram, pedidoPublico, nombreCompleto, historicoMixto, entregaResumen };

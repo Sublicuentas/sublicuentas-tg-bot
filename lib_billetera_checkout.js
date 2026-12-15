@@ -44,11 +44,11 @@ async function configuracion(db) {
 function cotizar({ productos = [], descuentoCombo = 0, totalCombo = 0, negocio = "sublicuentas", saldos = {}, usarGiftCard = false, cfg = CFG_BASE, costos = {} }) {
   const conPrecio = productos.filter((p) => p.precioCatalogo !== null && p.precioCatalogo !== undefined);
   if (conPrecio.length !== productos.length) return { ok: false, error: "billetera_no_aplica_comision", detail: "Los productos «por comisión» se pagan con transferencia y comprobante." };
-  const subtotal = conPrecio.reduce((a, p) => a + Number(p.precioCatalogo) * (p.cantidad || 1), 0);
+  const subtotal = conPrecio.reduce((a, p) => a + Number(p.precioCatalogo) * (p.cantidad || 1) * (p.meses || 1), 0); // R266 · × meses
   const giftPedido = usarGiftCard === true && negocio === "sublicuentas" && Number(saldos.promocional) > 0;
   const sinDescuento = giftPedido && !cfg.combinarGiftDescuento;
   const lineas = conPrecio.map((p) => {
-    const cant = p.cantidad || 1, bruto = Number(p.precioCatalogo) * cant;
+    const cant = (p.cantidad || 1) * (p.meses || 1), bruto = Number(p.precioCatalogo) * cant; // R266 · cada mes pagado cuenta como una unidad
     const neto = subtotal > 0 ? bruto - descuentoCombo * (bruto / subtotal) : bruto; // parte del descuento por combo
     const unit = neto / cant, excl = esExcluido(p, cfg.excluir), c = costos[claveCosto(p)] || {};
     let descUnit = 0, motivo = "";

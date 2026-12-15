@@ -985,23 +985,28 @@ async function revRenovarSeleccionConPago({ clienteId, socioNorm, socioNombre, s
       if (!(precio > 0)) throw Object.assign(new Error("precio_no_resuelto"), { status: 409, publicError: "precio_no_resuelto", detail: `${svc.plataforma || "Servicio"} no tiene precio guardado; pida a Sublicuentas que lo registre.` });
       const campo = revCampoFechaServicio(svc);
       const anterior = revParseFecha(svc[campo] || svc.fechaRenovacion || svc.vencimiento || svc.vence || svc.fechaFin);
-      let nf = revParseFechaInput(nuevaFecha);
-      if (!nf && meses) nf = revAddMonths(anterior && revDiasRest(anterior) > 0 ? anterior : new Date(), Number(meses)); // mes calendario
+      // R266 · Se cobra por mes: +3m = precio × 3. Con «meses» cada servicio avanza desde SU fecha.
+      // Con fecha manual se cobran los meses que cubre esa fecha (redondeado, mínimo 1).
+      const baseFecha = anterior && revDiasRest(anterior) > 0 ? anterior : new Date();
+      const mesesPedidos = Math.min(12, Math.max(1, Math.floor(Number(meses)) || 1));
+      let nf = meses ? null : revParseFechaInput(nuevaFecha);
+      if (!nf && meses) nf = revAddMonths(baseFecha, mesesPedidos); // mes calendario
       if (!nf || isNaN(nf)) throw Object.assign(new Error("fecha_invalida"), { status: 400, publicError: "fecha_invalida" });
+      const mesesCobro = meses ? mesesPedidos : Math.min(24, Math.max(1, Math.round((nf.getTime() - new Date(baseFecha).getTime()) / (30.4375 * 86400000))));
       svc[campo] = revFechaDMY(nf); svc.ultimaRenovacionAt = ahora;
       const pn = normVendedor(socioNorm); svc.ultimaRenovacionProcesadaPor = pn === "geissel" ? "geisell" : pn;
       servicios[ix] = svc;
-      items.push({ c, svc, ix, campo, fechaFinal: revFechaDMY(nf), fechaAnterior: anterior ? revFechaDMY(anterior) : "", precio, compraId: String(svc.compraId || `servicio-${ix}`), servicio: svc.plataforma || svc.servicio || svc.nombre || "Servicio" });
+      items.push({ c, svc, ix, campo, fechaFinal: revFechaDMY(nf), fechaAnterior: anterior ? revFechaDMY(anterior) : "", precio: precio * mesesCobro, precioMes: precio, mesesCobro, compraId: String(svc.compraId || `servicio-${ix}`), servicio: svc.plataforma || svc.servicio || svc.nombre || "Servicio" });
     }
     tx.update(ref, { servicios, ...camposResumenVendedores(servicios, c), updatedAt: ahora, ultimaRenovacionAt: ahora });
     const total = items.reduce((a, x) => a + x.precio, 0);
-    const rel = { socioNorm, socioNombre, clienteId: id, clienteNombre: c.nombrePerfil || c.nombre || "", compraId: items.map((x) => x.compraId).join(","), plataforma: items.map((x) => x.servicio).join(", "), tipoOrigen: "renovacion", operationId, serviciosSocio: items.map((x) => ({ compraId: x.compraId, servicio: x.servicio, precio: x.precio, fechaAnterior: x.fechaAnterior, fechaNueva: x.fechaFinal })), meses: nuevaFecha ? 0 : Math.max(1, Number(meses) || 1), fechaPersonalizada: !!nuevaFecha };
-    const movs = r108Movs(tx, { idBase: opKey, subtipo: "renovacion_socio", total, banco, cicloId, rel, auditoria: { accion: "renovacion_socio", targetType: "renovacion", targetId: opKey, clienteId: id, detalle: `Socio ${socioNombre} renovó ${items.map((x) => `${x.servicio} ${x.fechaAnterior || "—"}→${x.fechaFinal} (L${x.precio})`).join(" · ")} · total L${total} en ${banco.nombre}`, after: { total, banco: banco.nombre, servicios: rel.serviciosSocio, modo: nuevaFecha ? "fecha personalizada" : `+${Math.max(1, Number(meses) || 1)}m` } } });
+    const rel = { socioNorm, socioNombre, clienteId: id, clienteNombre: c.nombrePerfil || c.nombre || "", compraId: items.map((x) => x.compraId).join(","), plataforma: items.map((x) => x.servicio).join(", "), tipoOrigen: "renovacion", operationId, serviciosSocio: items.map((x) => ({ compraId: x.compraId, servicio: x.servicio, precio: x.precio, precioMes: x.precioMes, meses: x.mesesCobro, fechaAnterior: x.fechaAnterior, fechaNueva: x.fechaFinal })), meses: nuevaFecha ? 0 : Math.max(1, Number(meses) || 1), fechaPersonalizada: !!nuevaFecha };
+    const movs = r108Movs(tx, { idBase: opKey, subtipo: "renovacion_socio", total, banco, cicloId, rel, auditoria: { accion: "renovacion_socio", targetType: "renovacion", targetId: opKey, clienteId: id, detalle: `Socio ${socioNombre} renovó ${items.map((x) => `${x.servicio} ${x.fechaAnterior || "—"}→${x.fechaFinal} (L${x.precioMes} × ${x.mesesCobro} = L${x.precio})`).join(" · ")} · total L${total} en ${banco.nombre}`, after: { total, banco: banco.nombre, servicios: rel.serviciosSocio, modo: nuevaFecha ? "fecha personalizada" : `+${Math.max(1, Number(meses) || 1)}m` } } });
     return { duplicado: false, items, total, ...movs };
   });
   if (out.duplicado) return out;
   const renovaciones = [];
-  for (const it of out.items) renovaciones.push({ ...(await revPostRenovacion({ id, socioNorm, meses, ...it })), precio: it.precio });
+  for (const it of out.items) renovaciones.push({ ...(await revPostRenovacion({ id, socioNorm, meses: it.mesesCobro, ...it })), precio: it.precio, mesesCobro: it.mesesCobro });
   return { ...out, renovaciones };
 }
 
@@ -1066,14 +1071,14 @@ app.post("/rev/renovacion", revAuth, async (req, res) => {
         vendedor:renovacionesFecha[i]?.vendedor||live.nombre_norm||req.rev.nombre_norm||"",
         fechaAnterior:renovacionesFecha[i]?.fechaAnterior||"",
         nuevaFecha:renovacionesFecha[i]?.nuevaFecha||String(nuevaFecha||""),
-        meses:Math.max(1,Number(meses)||1),
+        meses:renovacionesFecha[i]?.mesesCobro||Math.max(1,Number(meses)||1), // R266 · meses cobrados de ese servicio
         sorteoOk:renovacionesFecha[i]?.sorteo?.ok!==false,
         boletosCreados:Math.max(0,Number(renovacionesFecha[i]?.sorteo?.creados)||0)
       })),
       comentario: com,
       quien: (quien || "").toString().slice(0, 120),
       monto: pagoR108.total, montoAutomatico: true, bancoId: bancoR108.id, banco: bancoR108.nombre, operationId: opR108, finanzasIngresoId: pagoR108.ingresoId, // R108
-      preciosSnapshot: (pagoR108.items||[]).map(x=>({ compraId:x.compraId, servicio:x.servicio, precio:x.precio })),
+      preciosSnapshot: (pagoR108.items||[]).map(x=>({ compraId:x.compraId, servicio:x.servicio, precio:x.precio, precioMes:x.precioMes, meses:x.mesesCobro })),
       socio,
       socio_norm: live.nombre_norm || req.rev.nombre_norm || "",
       destino: destino.key,
@@ -1102,7 +1107,7 @@ app.post("/rev/renovacion", revAuth, async (req, res) => {
       `👤 Socio: ${cleanTg(socio, 80)}`,
       `📍 Pago para: ${destino.label}`,
       `🙍 Cliente: ${cleanTg(doc.cliente || "—", 120)}`,
-      `📦 Servicios: ${doc.servicios.map(x=>x.servicio||('Servicio '+(x.servicioIndex+1))).join(', ')}`,
+      `📦 Servicios: ${doc.servicios.map(x=>(x.servicio||('Servicio '+(x.servicioIndex+1)))+(x.meses>1?` (${x.meses} meses)`:'')).join(', ')}`,
       doc.renovado ? `📅 Nueva fecha: ${cleanTg(doc.nuevaFecha || "—", 30)} · ${doc.renovadosCantidad} renovado(s)` : "",
       `💵 Total (automático): L${doc.monto} · 🏦 ${cleanTg(doc.banco, 40)}`,
       doc.quien ? `🔁 Renovó: ${cleanTg(doc.quien, 80)}` : "",
@@ -1113,7 +1118,7 @@ app.post("/rev/renovacion", revAuth, async (req, res) => {
     let notifR = { n: doc.notificacion };
     try { notifR = await VTG.entregarVoucher(db, ref.id, { coleccion: "renovaciones", foto: imagenObj, caption: cap }); } catch (e) { console.error("rev/renovacion voucher_tg", ref.id, e?.message || e); }
 
-    res.json({ ok: true, notificacion: VTG.estadoPublico(notifR.n), id: ref.id, imagenUrl, renovado: doc.renovado, renovadosCantidad:doc.renovadosCantidad, nuevaFecha: doc.nuevaFecha, destino: destino.key, destinoLabel: destino.label, verificacionFicha: verificacion.ok === true, operacionDiaKey: doc.operacionDiaKey });
+    res.json({ ok: true, total: doc.monto, notificacion: VTG.estadoPublico(notifR.n), id: ref.id, imagenUrl, renovado: doc.renovado, renovadosCantidad:doc.renovadosCantidad, nuevaFecha: doc.nuevaFecha, destino: destino.key, destinoLabel: destino.label, verificacionFicha: verificacion.ok === true, operacionDiaKey: doc.operacionDiaKey });
   } catch (e) {
     console.error("rev/renovacion", e);
     res.status(e.status || 500).json({ error: e.publicError || "server", detail: e.message });
@@ -1303,13 +1308,18 @@ app.post("/rev/compra", revAuth, async (req, res) => {
         if (!snapCli.exists || !revFiltrarClientePorAliases(snapCli.data() || {}, aliases).servicios.length) return res.status(403).json({ error: "cliente_ajeno" });
       }
     }
+    // R266 · meses pagados por renglón (1–12). Solo servicios mensuales; el resto siempre 1. Lo decide el servidor.
+    productos.forEach((p) => {
+      const raw = p.__raw || {}, mod = p.modalidad || CS.modalidad(p.__item || {}, p.catalogCategory).m;
+      p.meses = CS.mesesValido(raw.meses, CS.mesesPermitido({ modalidad: mod, sub: p.catalogSub, nombre: p.servicioBase || p.servicio, precio: p.precioCatalogo }));
+    });
     productos.forEach((p) => { if (!p.planHbo) { const ph = require("./lib_hbo_planes").planDesdeNombreProducto(p.servicio || ""); if (ph) p.planHbo = ph; } }); // R196v · también pedidos v1
     productos.forEach((p) => { delete p.__raw; delete p.__item; });
 
     const comentario = cleanTg(b.comentario, 700);
     const clienteNombre = v2 ? clientePrincipal.nombre : cleanTg(b.clienteNombre, 80);
     const clienteApellido = v2 ? clientePrincipal.apellido : cleanTg(b.clienteApellido, 80);
-    const subtotalCatalogo = productos.reduce((a, p) => a + (p.precioCatalogo !== null ? Number(p.precioCatalogo || 0) * (p.cantidad || 1) : 0), 0);
+    const subtotalCatalogo = productos.reduce((a, p) => a + (p.precioCatalogo !== null ? Number(p.precioCatalogo || 0) * (p.cantidad || 1) * (p.meses || 1) : 0), 0); // R266 · × meses
     const conPrecio = productos.reduce((a, p) => a + (p.precioCatalogo !== null ? (p.cantidad || 1) : 0), 0);
     const hayComisionR108 = productos.some((p) => p.precioCatalogo === null);
     const descuentoCombo = Math.min(Math.max(conPrecio - 1, 0), 4) * 10; // 2=10, 3=20, 4=30, 5+=40
@@ -1469,8 +1479,8 @@ app.post("/rev/compra", revAuth, async (req, res) => {
         tx.set(ref, doc);
         r108Movs(tx, { idBase: `socio_compra_${ref.id}`, subtipo: "compra_socio", total: totalCombo, banco: bancoR108, cicloId,
           rel: { socioNorm: live.nombre_norm || req.rev.nombre_norm || "", socioNombre: socio, clienteNombre: r121NombreCompraSocio(productos, doc.cliente, socio), compraId: ref.id, pedidoId: ref.id, plataforma: productos.map((p) => p.servicio).join(", ").slice(0, 200), tipoOrigen: "compra", operationId: requestId, destino: destino.key,
-            productosSocio: productos.map((p) => ({ servicio: p.servicio, perfil: p.perfil || p.nombreCliente || "", cantidad: p.cantidad || 1, precioUnitario: p.precioCatalogo, entregaTipo: p.entregaTipo })), subtotal: subtotalCatalogo, descuento: descuentoCombo },
-          auditoria: { accion: "compra_socio", targetType: "compra", targetId: ref.id, detalle: `Socio ${socio} compró ${productos.map((p) => `${p.servicio}${(p.cantidad || 1) > 1 ? ` x${p.cantidad}` : ""} (L${p.precioCatalogo})`).join(" + ")} · subtotal L${subtotalCatalogo} − desc L${descuentoCombo} = L${totalCombo} en ${bancoR108.nombre}`, after: { subtotal: subtotalCatalogo, descuento: descuentoCombo, total: totalCombo, banco: bancoR108.nombre } } });
+            productosSocio: productos.map((p) => ({ servicio: p.servicio, perfil: p.perfil || p.nombreCliente || "", cantidad: p.cantidad || 1, meses: p.meses || 1, precioMes: p.precioCatalogo, precioUnitario: p.precioCatalogo === null ? null : Number(p.precioCatalogo) * (p.meses || 1), entregaTipo: p.entregaTipo })), subtotal: subtotalCatalogo, descuento: descuentoCombo },
+          auditoria: { accion: "compra_socio", targetType: "compra", targetId: ref.id, detalle: `Socio ${socio} compró ${productos.map((p) => `${p.servicio}${(p.cantidad || 1) > 1 ? ` x${p.cantidad}` : ""}${(p.meses || 1) > 1 ? ` · ${p.meses} meses` : ""} (L${p.precioCatalogo})`).join(" + ")} · subtotal L${subtotalCatalogo} − desc L${descuentoCombo} = L${totalCombo} en ${bancoR108.nombre}`, after: { subtotal: subtotalCatalogo, descuento: descuentoCombo, total: totalCombo, banco: bancoR108.nombre } } });
         return {};
       });
       if (r.dup) { const d = r.dup; return res.json({ ok:true, id:ref.id, duplicate:true, estado:d.estado||"pendiente", destino:d.destino||"", destinoLabel:d.destinoLabel||"", totalCombo:Number(d.totalCombo||0), descuentoCombo:Number(d.descuentoCombo||0), notificacion: VTG.estadoPublico(d.notificacion) }); }
@@ -1552,7 +1562,7 @@ app.post("/rev/compra", revAuth, async (req, res) => {
 
     // Fase 2 · push SOLO al vendedor que eligió el socio (Sublicuentas o Relojes): pedido nuevo, plata esperando entrega.
     // Sin datos de entrega en el aviso.
-    const resumenPush = productos.map((p) => `${p.servicioBase || p.servicio}${(p.cantidad || 1) > 1 ? ` ×${p.cantidad}` : ""}`).join(", ");
+    const resumenPush = productos.map((p) => `${p.servicioBase || p.servicio}${(p.cantidad || 1) > 1 ? ` ×${p.cantidad}` : ""}${(p.meses || 1) > 1 ? ` (${p.meses} meses)` : ""}`).join(", ");
     await require("./lib_push").avisar(db, admin, {
       usuarios: [destino.key],
       titulo: `🛒 Pedido de ${cleanTg(socio, 40)}`,

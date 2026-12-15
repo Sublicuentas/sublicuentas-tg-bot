@@ -114,7 +114,7 @@ function registrar(app, d) {
       const e = s.exists ? s.data() || {} : null;
       const vers = s.exists ? await db.collection(COL.ent).doc(id).collection("versiones").orderBy("n", "desc").limit(10).get() : { docs: [] };
       renglones.push({
-        renglonId: rid, servicio: p.servicio || compra.servicio || "", clienteNombre: p.clienteNombre || p.perfil || compra.cliente || "", modalidad: p.modalidad || p.entregaTipo || "",
+        renglonId: rid, servicio: (p.servicio || compra.servicio || "") + (Number(p.meses) > 1 ? ` · paga ${Number(p.meses)} meses` : ""), meses: Math.max(1, Number(p.meses) || 1), clienteNombre: p.clienteNombre || p.perfil || compra.cliente || "", modalidad: p.modalidad || p.entregaTipo || "", // R266
         datos: { dispositivo: p.dispositivo || "", correo: p.correo || "", detalle: p.detalleServicio || "", notas: p.notas || "" },
         fichaPagada: (() => { const v = amarradas.filter((x) => x.productoIdx === i).pop(); return v ? { clienteId: v.clienteId, servicioCompraId: v.servicioCompraId, clienteNombre: v.clienteNombre, plataforma: v.plataforma } : null; })(),
         entrega: e ? {
