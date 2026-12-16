@@ -2088,6 +2088,20 @@ async function moverCuentaPorAccesoLocal(chatId, accesoRaw = "", nuevaRaw = "", 
   return mostrarPanelCorreo(chatId, r.nueva, r.ident);
 }
 
+// R267 · También busca clientes de Diana (Publinexthn). Solo admin; nunca claves ni PIN. Devuelve true si mostró algo.
+async function mostrarClientesAlianza(chatId, q, { solo = false } = {}) {
+  try {
+    const AB = require("./lib_alianza_buscar");
+    const xs = await AB.buscar(db, q);
+    if (!xs.length) return false;
+    const { alz } = await AB.cargar(db, "publinexthn");
+    if (!solo) await bot.sendMessage(chatId, `🚀 También ${xs.length === 1 ? "hay un cliente" : `hay ${xs.length} clientes`} de Diana (Publinexthn) con «${String(q).slice(0, 40)}»:`);
+    for (const c of xs.slice(0, 5)) await bot.sendMessage(chatId, AB.fichaTexto(c, alz, { esc: escMD }), { parse_mode: "Markdown" });
+    if (xs.length > 5) await bot.sendMessage(chatId, `… y ${xs.length - 5} más. Escriba el nombre completo o el código PUB-.`);
+    return true;
+  } catch (e) { try { logErr("busqueda.alianza", e); } catch (_) {} return false; }
+}
+
 async function resolverBusquedaAdmin(chatId, query = "") {
   const q = String(query || "").trim().replace(/^\/+/, "").trim();
   if (!q) return bot.sendMessage(chatId, "⚠️ Escriba algo para buscar.");
@@ -2130,7 +2144,8 @@ async function resolverBusquedaAdmin(chatId, query = "") {
       });
     }
 
-    // Email no encontrado en inventario → sin resultados
+    // Email no encontrado en inventario → ¿es de un cliente de Diana? (R267)
+    if (await mostrarClientesAlianza(chatId, q, { solo: true })) return;
     return bot.sendMessage(chatId, "⚠️ Sin resultados.");
   }
 
@@ -2185,11 +2200,13 @@ async function resolverBusquedaAdmin(chatId, query = "") {
       });
     }
 
+    if (await mostrarClientesAlianza(chatId, q, { solo: true })) return; // R267 · clientes de Diana
     return bot.sendMessage(chatId, "⚠️ Sin resultados.");
   }
 
-  if (dedup.length === 1) return enviarFichaCliente(chatId, dedup[0].id);
-  return enviarListaResultadosClientes(chatId, dedup);
+  const out = dedup.length === 1 ? await enviarFichaCliente(chatId, dedup[0].id) : await enviarListaResultadosClientes(chatId, dedup);
+  await mostrarClientesAlianza(chatId, q); // R267 · si también hay clientes de Diana con ese nombre, salen abajo
+  return out;
 }
 
 async function upsertPanel(chatId, text, keyboardArg = [], parseMode = "Markdown") {
