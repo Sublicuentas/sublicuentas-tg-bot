@@ -117,6 +117,10 @@ if (FLAGS.keepalivePanel) {
       run: () => require("./index_41_alianza_tg").tareaDiaria(),
     },
     {
+      id: "pagos_proveedor_8am", type: "daily", hour: 8, minute: 5, // R268 · Prime, extras VIP, cuentas madre y Spotify: 3 días, 1 día, hoy y vencidos
+      run: () => { const { getLocalParts } = require("./lib_hardening"); const { TZ } = require("./index_01_core"); return require("./index_45_pagos_proveedor").tareaDiaria({ db, admin, hoy: getLocalParts(new Date(), TZ).ymd, enqueue: require("./index_22_telegram_outbox").enqueueTelegramJob, destinos: require("./lib_destinos_tg").getDestinoChatIds, push: require("./lib_push") }); },
+    },
+    {
       id: "recordatorios_11am",
       type: "daily",
       hour: 11,

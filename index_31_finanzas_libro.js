@@ -611,11 +611,12 @@ async function registrarOperacionPago(args) {
   const prep = await prepararPagoTg(args);
   return db.runTransaction(async (tx) => escribirPagoTg(tx, prep, await leerPagoTg(tx, prep), args.cliente || {}));
 }
-async function registrarAbonoTg({ cuentaId, monto, bancoId, opId, actor }) {
+async function registrarAbonoTg({ cuentaId, monto, bancoId, opId, actor, fechaPago = "" }) { // R268 · fechaPago = día real en que entró el dinero
   const methods = await loadMethods(); const banco = methods.find((m) => m.id === bancoId);
   if (!banco || !(R.money(monto) > 0)) throw Object.assign(new Error("Abono inválido."), { userError: true });
   const ref = db.collection("finanzas_movimientos").doc(opDocId("abono", actor.uid, opId)), cxcRef = db.collection(CXC).doc(cuentaId);
-  const hoy = hoyYmd(), now = new Date().toISOString(); monto = R.money(monto);
+  const hoyReal = hoyYmd(), now = new Date().toISOString(); monto = R.money(monto);
+  const hoy = /^\d{4}-\d{2}-\d{2}$/.test(String(fechaPago)) && fechaPago <= hoyReal && R.daysBetweenYmd(fechaPago, hoyReal) <= 30 ? fechaPago : hoyReal;
   return db.runTransaction(async (tx) => {
     const [ya, cs] = await Promise.all([tx.get(ref), tx.get(cxcRef)]);
     if (ya.exists) return { duplicado: true };
@@ -1047,16 +1048,28 @@ Pendiente: *${lps(c.saldoPendiente)}*${(c.abonos || []).length ? `\nAbonos: ${(c
 
 Escriba cuánto pagó ahora:`, { parse_mode: "Markdown" });
     }
-    if (data.startsWith("fl:ab:bank:") && p.mode === "flAbBanco") {
-      try {
-        const r = await registrarAbonoTg({ cuentaId: p.cuentaId, monto: p.monto, bancoId: data.slice("fl:ab:bank:".length), opId: p.opId, actor: await actorDe(userId) });
-        pending.delete(String(chatId));
-        await bot.sendMessage(chatId, r.duplicado ? "Ese abono ya estaba registrado." : `✅ Abono de ${lps(p.monto)} en ${r.banco}. Pendiente: ${lps(r.saldoPendiente)}${r.saldoPendiente <= 0 ? " · PAGADO" : ""}.`);
-      } catch (e) { pending.delete(String(chatId)); await bot.sendMessage(chatId, `⚠️ ${String(e?.message || e).slice(0, 200)}`); }
-      return panelPendientes(chatId, p.tipo || "");
+    if (data.startsWith("fl:ab:bank:") && p.mode === "flAbBanco") { // R268 · después del banco: ¿qué día entró el dinero?
+      p.bancoId = data.slice("fl:ab:bank:".length); p.mode = "flAbFecha"; pending.set(String(chatId), p);
+      const hoyF = hoyYmd(), kb = [[0, "Hoy"], [-1, "Ayer"], [-2, "Antier"]].map(([n, t]) => { const f = R.addDaysYmd(hoyF, n); return { text: `${t} ${ymdToDmy(f).slice(0, 5)}`, callback_data: `fl:ab:f:${f}` }; });
+      return upsertPanel(chatId, `Abono: *${lps(p.monto)}*\n¿Qué día entró el dinero al banco?`, [kb, [{ text: "✍️ Otra fecha", callback_data: "fl:ab:f:otra" }]]);
+    }
+    if (data.startsWith("fl:ab:f:") && p.mode === "flAbFecha") {
+      const v = data.slice("fl:ab:f:".length);
+      if (v === "otra") { p.mode = "flAbFechaTxt"; pending.set(String(chatId), p); return bot.sendMessage(chatId, "✍️ Escriba el día que entró el dinero (dd/mm/yyyy), máximo 30 días atrás:"); }
+      return registrarAbonoPaso(chatId, userId, p, v);
     }
   } catch (e) { logErr("finanzas_libro.callback", e); return bot.sendMessage(chatId, `⚠️ ${String(e?.message || e).slice(0, 220)}`); }
   return null;
+}
+
+// R268 · registra el abono con el día real en que entró el dinero (Hoy, Ayer, Antier u otra fecha de hasta 30 días)
+async function registrarAbonoPaso(chatId, userId, p, fechaPago) {
+  try {
+    const r = await registrarAbonoTg({ cuentaId: p.cuentaId, monto: p.monto, bancoId: p.bancoId, opId: p.opId, actor: await actorDe(userId), fechaPago });
+    pending.delete(String(chatId));
+    await bot.sendMessage(chatId, r.duplicado ? "Ese abono ya estaba registrado." : `✅ Abono de ${lps(p.monto)} en ${r.banco} · entró el ${ymdToDmy(fechaPago)}. Pendiente: ${lps(r.saldoPendiente)}${r.saldoPendiente <= 0 ? " · PAGADO" : ""}.`);
+  } catch (e) { pending.delete(String(chatId)); await bot.sendMessage(chatId, `⚠️ ${String(e?.message || e).slice(0, 200)}`); }
+  return panelPendientes(chatId, p.tipo || "");
 }
 
 async function confirmarSaldoInicialTg(chatId, userId, p, desde) {
@@ -1078,6 +1091,12 @@ async function handleText(chatId, userId, text, p) {
       if (!ymd) return bot.sendMessage(chatId, "Escriba la fecha como dd/mm/yyyy. Ejemplo: 03/10/2026");
       try { const r = await ajustarFechaMovimiento({ movimientoId: p.movimientoId, nuevaFecha: ymd, actor: await actorDe(userId) }); pending.delete(String(chatId)); await bot.sendMessage(chatId, r.sinCambios ? "✅ Esa fecha ya estaba correcta." : `✅ Fecha financiera ajustada: ${r.antes ? ymdToDmy(r.antes) : "Sin fecha"} → ${ymdToDmy(r.despues)}.\nQuedó registrado en Auditoría.`); return panelAjustarFechas(chatId, p.page || 0); }
       catch (e) { return bot.sendMessage(chatId, `⚠️ ${String(e?.message || e).slice(0, 200)}`); }
+    }
+    if (p.mode === "flAbFechaTxt") { // R268
+      const m = t.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/); const f = m ? `${m[3]}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}` : "";
+      const hoyF = hoyYmd();
+      if (!f || f > hoyF || R.daysBetweenYmd(f, hoyF) > 30) return bot.sendMessage(chatId, "Fecha inválida: dd/mm/yyyy, no futura y máximo 30 días atrás.");
+      return registrarAbonoPaso(chatId, userId, p, f);
     }
     if (p.mode === "flPgFecha") {
       const m = t.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/); const f = m ? `${m[3]}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}` : "";
