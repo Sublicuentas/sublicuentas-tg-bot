@@ -111,3 +111,14 @@ test("R271 · imapAllowed calla para Diana (index_41 le responde) y el módulo I
   assert.match(src, /const \{ bot, db, EMAIL_ACCOUNTS \} = require\("\.\/index_01_core"\)/);
   assert.match(src, /alianza_telegram"\)\.doc\(String\(userId/);
 });
+
+test("R272 · Diana pide una cuenta completa para ella desde el bot", async () => {
+  await T.tryCallback(cb(DIANA, "alz:np"));
+  assert.ok(botones(ultimo(DIANA)).some((b) => b.callback_data === "alz:np:yo"));
+  await T.tryCallback(cb(DIANA, "alz:np:yo"));
+  await T.tryCallback(cb(DIANA, "alz:np:p:1")); // Disney+
+  assert.match(ultimo(DIANA).texto, /cuenta completa/);
+  await T.tryCallback(cb(DIANA, "alz:np:ok"));
+  const ped = [...db.store.entries()].filter(([k]) => k.startsWith("alianza_pedidos/")).map(([, v]) => v).pop();
+  assert.equal(ped.plataforma, "Disney+ (cuenta completa)"); assert.equal(ped.cuentaCompleta, true); assert.equal(ped.clienteId, "");
+});
