@@ -13,7 +13,7 @@
 const { ImapFlow } = require("imapflow");
 const { simpleParser } = require("mailparser");
 
-const { bot, EMAIL_ACCOUNTS } = require("./index_01_core");
+const { bot, db, EMAIL_ACCOUNTS } = require("./index_01_core");
 const { logErr, escMD } = require("./index_02_utils_roles");
 const accessControl = require("./index_23_access_control");
 
@@ -1052,6 +1052,8 @@ async function imapAllowed(msg, permission) {
   const userId = msg?.from?.id;
   const chatId = msg?.chat?.id;
   if (await accessControl.hasPermission(userId, permission)) return true;
+  // R271 · Diana (Telegram vinculado a la alianza): sus comandos los atiende index_41 con SOLO sus cuentas; aquí no se responde doble
+  try { const v = await db.collection("alianza_telegram").doc(String(userId || "")).get(); if (v.exists && (v.data() || {}).activo) return false; } catch (_) {}
   try { await bot.sendMessage(chatId, "⛔ No tiene permiso para esta función."); } catch (_) {}
   return false;
 }

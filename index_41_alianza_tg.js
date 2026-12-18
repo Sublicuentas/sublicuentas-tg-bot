@@ -26,7 +26,35 @@ const fechaDMY = (ymd) => { if (!ymd) return "—"; const [y, m, d] = String(ymd
 const corteTxt = (id) => { const m = /^(\d{4})-(\d{2})-([AB])$/.exec(id || ""); return m ? `${m[3] === "A" ? "1–15" : "16–fin"} ${["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"][+m[2] - 1]} ${m[1]}` : id; };
 const kb = (rows) => ({ reply_markup: { inline_keyboard: rows } });
 
-function crearAlianzaTg({ db, bot, enqueue, getDestinoChatIds, env = process.env, reloj = () => new Date() }) {
+function crearAlianzaTg({ db, bot, enqueue, getDestinoChatIds, env = process.env, reloj = () => new Date(), imap = null }) {
+  // R271 · Códigos para Diana: los mismos comandos del bot (código, Hogar de Netflix, Prime, enlace de clave, bandeja),
+  // pero SOLO de las cuentas que están en sus fichas o en sus cuentas completas.
+  //  · Cuentas suyas: código, Hogar, Prime, enlace de cambio de clave y bandeja.
+  //  · Cuentas del Inventario de Sublicuentas que usan sus clientes: solo código, Hogar y Prime (nunca cambio de clave ni bandeja).
+  //  · Cualquier otro correo: «no es de sus cuentas». Cada consulta queda en la bitácora de la alianza (correo enmascarado).
+  const IMAP = () => imap || require("./index_07_imap");
+  const COD = { code: ["cmdCode", "🔑 Código de inicio"], hogar: ["cmdHogar", "🏠 Hogar Netflix"], prime: ["cmdPrime", "📦 Prime"], link: ["cmdLink", "🔐 Enlace de clave"], inbox: ["cmdInbox", "📨 Bandeja"] };
+  const SOLO_SUYAS = new Set(["link", "inbox"]);
+  const enmascararC = (c) => { const [u, d] = String(c || "").split("@"); return d ? `${u.slice(0, 2)}•••@${d}` : "•••"; };
+  async function cuentaDiana(aid, correo) {
+    const c = String(correo || "").trim().toLowerCase(); if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(c)) return null;
+    const [cs, ctas] = await Promise.all([db.collection("alianza_clientes").where("allianceId", "==", aid).get(), db.collection("alianza_cuentas").where("allianceId", "==", aid).get().catch(() => ({ docs: [] }))]);
+    let propia = ctas.docs.some((d) => { const x = d.data() || {}; return x.estado === "activa" && String(x.correo || "").toLowerCase() === c; }), nuestra = false, plataforma = "";
+    cs.docs.forEach((d) => { const x = d.data() || {}; if (x.allianceId !== aid || x.estado === "inactivo") return;
+      (x.servicios || []).forEach((sv) => { if (String(sv.correo || "").trim().toLowerCase() !== c) return; plataforma = plataforma || sv.plataformaNombre || sv.plataforma || ""; if (sv.inventarioId || sv.origenEntrega === "sublicuentas") nuestra = true; else propia = true; }); });
+    if (!propia && !nuestra) return null;
+    return { correo: c, propia, plataforma, tipos: Object.keys(COD).filter((t) => propia || !SOLO_SUYAS.has(t)) };
+  }
+  async function pedirCodigo(chatId, actor, correo, tipo) {
+    const cta = await cuentaDiana(actor.allianceId, correo);
+    if (!cta) return enviar(chatId, "⛔ Ese correo no es de sus cuentas. Solo puede ver códigos de las cuentas de sus clientes.", kb([[{ text: "🔑 Otro correo", callback_data: "alz:cod" }, { text: "⬅️ Menú", callback_data: "alz:m" }]]));
+    if (!cta.tipos.includes(tipo)) return enviar(chatId, "⛔ Esa cuenta es de Sublicuentas: ahí solo puede ver código de inicio, Hogar y Prime.");
+    try { await db.collection("alianza_auditoria").add({ allianceId: actor.allianceId, actorTipo: "alianza", actorUsuario: actor.usuario, accion: "codigo_tg", objetivo: enmascararC(cta.correo), tipo, at: reloj().toISOString() }); } catch (_) {}
+    await IMAP()[COD[tipo][0]](chatId, cta.correo);
+    return enviar(chatId, "¿Algo más con esta cuenta?", kb([...opcionesCodigo(cta), [{ text: "🔑 Otro correo", callback_data: "alz:cod" }, { text: "⬅️ Menú", callback_data: "alz:m" }]]));
+  }
+  const opcionesCodigo = (cta) => { const bs = cta.tipos.map((t) => ({ text: COD[t][1], callback_data: `alz:cod:${t}` })); return Array.from({ length: Math.ceil(bs.length / 2) }, (_, i) => bs.slice(i * 2, i * 2 + 2)); };
+
   const estados = new Map(); // chatId → { paso, ..., at }
   const portal = () => String(env.SUBLICHAT_WEB_URL || "https://sublichat.capuchino.lat").split(",")[0].trim().replace(/\/+$/, "") + "/alianza";
   const enviar = (chatId, texto, extra = {}) => bot.sendMessage(chatId, texto, { disable_web_page_preview: true, ...extra }).catch((e) => console.error("alianza_tg_send", e?.message || e));
@@ -92,7 +120,8 @@ function crearAlianzaTg({ db, bot, enqueue, getDestinoChatIds, env = process.env
     return enviar(chatId, texto, kb([
       [{ text: "📋 Cartera", callback_data: "alz:car" }, { text: "🛒 Nuevo pedido", callback_data: "alz:np" }],
       [{ text: "📦 Mis pedidos", callback_data: "alz:ped" }, { text: "🔁 Renovaciones", callback_data: "alz:ren" }],
-      [{ text: "🧾 Mi corte", callback_data: "alz:cor" }, { text: "🌐 Abrir portal", url: portal() }],
+      [{ text: "🧾 Mi corte", callback_data: "alz:cor" }, { text: "🔑 Códigos", callback_data: "alz:cod" }],
+      [{ text: "🌐 Abrir portal", url: portal() }],
     ]));
   }
   function menuSub(chatId) {
@@ -153,6 +182,14 @@ function crearAlianzaTg({ db, bot, enqueue, getDestinoChatIds, env = process.env
     const vivo = st && Date.now() - st.at < ESPERA_MS;
     const actor = await actorAlianza(userId);
     if (actor) { // Diana: todo lo que escriba lo atiende la alianza (no tiene otros menús en el bot)
+      const mc = /^\/(code|hogar|prime|link|inbox)\s+(\S+)/i.exec(texto); // R271 · los mismos comandos de siempre, solo con sus cuentas
+      if (mc) { estados.set(String(chatId), { paso: "cod_ok", correo: mc[2].toLowerCase(), at: Date.now() }); await pedirCodigo(chatId, actor, mc[2], mc[1].toLowerCase()); return true; }
+      if (vivo && st.paso === "cod") {
+        const cta = await cuentaDiana(actor.allianceId, texto);
+        if (!cta) { await enviar(chatId, "⛔ Ese correo no es de sus cuentas (o está mal escrito). Escriba el correo de la cuenta de su cliente:", kb([[{ text: "⬅️ Menú", callback_data: "alz:m" }]])); return true; }
+        Object.assign(st, { paso: "cod_ok", correo: cta.correo, at: Date.now() });
+        await enviar(chatId, `🔑 ${cta.correo}${cta.plataforma ? ` · ${cta.plataforma}` : ""}${cta.propia ? "" : "\n(cuenta de Sublicuentas: solo código, Hogar y Prime)"}\n¿Qué necesita?`, kb([...opcionesCodigo(cta), [{ text: "⬅️ Menú", callback_data: "alz:m" }]])); return true;
+      }
       if (/^\/(start|menu|alianza|cancelar)\b/i.test(texto) || !vivo) { estados.delete(String(chatId)); await menuAlianza(chatId); return true; }
       if (st.paso === "buscar") { await cartera(chatId, actor, texto); return true; }
       if (st.paso === "np_cli") {
@@ -251,6 +288,12 @@ function crearAlianzaTg({ db, bot, enqueue, getDestinoChatIds, env = process.env
     const [, cmd, a, b] = data.split(":");
     if (cmd === "m") { estados.delete(String(chatId)); await menuAlianza(chatId); return true; }
     if (cmd === "car") { await cartera(chatId, actor); return true; }
+    if (cmd === "cod") { // R271
+      if (!a) { estados.set(String(chatId), { paso: "cod", at: Date.now() }); await enviar(chatId, "🔑 Códigos\nEscriba el correo de la cuenta (el de la ficha de su cliente):", kb([[{ text: "⬅️ Menú", callback_data: "alz:m" }]])); return true; }
+      const st = estados.get(String(chatId));
+      if (!st || !st.correo || !COD[a]) { estados.set(String(chatId), { paso: "cod", at: Date.now() }); await enviar(chatId, "Escriba otra vez el correo de la cuenta:"); return true; }
+      st.at = Date.now(); await pedirCodigo(chatId, actor, st.correo, a); return true;
+    }
     if (cmd === "ped") { await pedidos(chatId, actor); return true; }
     if (cmd === "ren") { await renovaciones(chatId, actor); return true; }
     if (cmd === "cor") { await corte(chatId, actor); return true; }
