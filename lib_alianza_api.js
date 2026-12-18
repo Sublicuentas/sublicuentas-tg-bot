@@ -749,20 +749,23 @@ async function handleAlianza(db, actor, b, res, { ahora = new Date().toISOString
 
   // ================================================================ R216 · ETAPA D completa — pedidos/entregas, combos, analítica, reportes
   const ESTADOS_PEDIDO = ['SOLICITADO', 'EN_PROCESO', 'ENTREGADO', 'INCIDENCIA', 'RESUELTO', 'RECHAZADO'];
-  const vistaPedido = (id, d) => ({ id, codigo: d.codigo, clienteId: d.clienteId, clienteCodigo: d.clienteCodigo, clienteNombre: d.clienteNombre, plataforma: d.plataforma, tipo: d.tipo, nota: d.nota || '',
+  const vistaPedido = (id, d) => ({ id, codigo: d.codigo, clienteId: d.clienteId, clienteCodigo: d.clienteCodigo, clienteNombre: d.clienteNombre, plataforma: d.plataforma, tipo: d.tipo, nota: d.nota || '', cuentaCompleta: !!d.cuentaCompleta,
     estado: d.estado, cuentaRef: d.cuentaRef || '', respuesta: d.respuesta || '', incidencia: d.incidencia || '', creadoAt: d.creadoAt, actualizadoAt: d.actualizadoAt || d.creadoAt, historial: d.historial || [] });
 
   if (accion === 'crear_pedido') { // Diana pide a Sublicuentas una cuenta/perfil para su cliente
     const bloqueo = soloAlianza(); if (bloqueo) return bloqueo;
     const operationId = idSeguro(b.operationId); if (!operationId || operationId.length < 8) return no(400, 'Falta operationId.');
-    const cli = await leerPropio(db, C.CLI, b.clienteId, actor); if (!cli) return no(404, 'Cliente no existe.');
     const plataforma = txt(b.plataforma, 60); if (!claveP(plataforma)) return no(400, 'Escriba el servicio.');
+    const completa = b.cuentaCompleta === true || /\(cuenta completa\)\s*$/i.test(plataforma); // R272 · igual que Sublichat HQ
+    const paraMi = completa && !b.clienteId;
+    const cli = paraMi ? { id: '', data: { codigo: '', nombre: 'Para Diana (vender perfiles)' } } : await leerPropio(db, C.CLI, b.clienteId, actor); if (!cli) return no(404, 'Cliente no existe.');
     const opRef = db.collection(C.OPS).doc(`${actor.allianceId}_${operationId}`), alzRef = db.collection(C.ALZ).doc(actor.allianceId);
     const r = await db.runTransaction(async (tx) => {
       const op = await tx.get(opRef); if (op.exists) return { duplicado: true, ...(op.data() || {}) };
       const alz = await tx.get(alzRef); const n = Number(((alz.exists && alz.data()) || {}).contadorPedidos || 0) + 1;
       const ref = db.collection(C.PED).doc(); const codigo = `PED-${String(n).padStart(4, '0')}`;
       const datos = { allianceId: actor.allianceId, codigo, clienteId: cli.id, clienteCodigo: cli.data.codigo, clienteNombre: cli.data.nombre, plataforma, tipo: b.tipo === 'renovacion' ? 'renovacion' : 'nueva',
+        ...(completa ? { cuentaCompleta: true } : {}),
         nota: txt(b.nota, 300), estado: 'SOLICITADO', creadoAt: ahora, creadoPor: actor.usuario, historial: [{ estado: 'SOLICITADO', at: ahora, por: actor.usuario }] };
       tx.set(ref, datos); tx.set(alzRef, { contadorPedidos: n }, { merge: true }); tx.set(opRef, { pedidoId: ref.id, codigo, accion: 'crear_pedido', at: ahora });
       auditar(tx, db, actor, { accion: 'crear_pedido', objetivo: `${C.PED}/${ref.id}`, despues: datos, operationId }, ahora);

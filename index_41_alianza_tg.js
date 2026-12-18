@@ -167,10 +167,10 @@ function crearAlianzaTg({ db, bot, enqueue, getDestinoChatIds, env = process.env
 
   // Nuevo pedido (Diana): cliente → servicio → tipo → nota opcional → enviar
   async function pasoPedido(chatId, actor, st) {
-    if (st.paso === "np_cli") return enviar(chatId, "🛒 Nuevo pedido\nEscriba el código del cliente (ej. PUB-0001) o parte del nombre.", kb([[{ text: "Cancelar", callback_data: "alz:m" }]]));
+    if (st.paso === "np_cli") return enviar(chatId, "🛒 Nuevo pedido\nEscriba el código del cliente (ej. PUB-0001) o parte del nombre.\n\n¿Quiere una cuenta completa para usted (para vender perfiles)? Toque el botón.", kb([[{ text: "🗂️ Cuenta completa para mí", callback_data: "alz:np:yo" }], [{ text: "Cancelar", callback_data: "alz:m" }]]));
     if (st.paso === "np_plat") return enviar(chatId, `Cliente: ${st.cli.codigo} ${st.cli.nombre}\n¿Qué servicio necesita?`, kb([...Array.from({ length: Math.ceil(PLATS.length / 2) }, (_, i) => PLATS.slice(i * 2, i * 2 + 2).map((p) => ({ text: p, callback_data: `alz:np:p:${PLATS.indexOf(p)}` }))), [{ text: "Otro (escribirlo)", callback_data: "alz:np:p:x" }], [{ text: "Cancelar", callback_data: "alz:m" }]]));
-    if (st.paso === "np_tipo") return enviar(chatId, `${st.cli.codigo} · ${st.plat}\n¿Es cuenta nueva o renovación?`, kb([[{ text: "Nueva", callback_data: "alz:np:t:n" }, { text: "Renovación", callback_data: "alz:np:t:r" }], [{ text: "Cancelar", callback_data: "alz:m" }]]));
-    if (st.paso === "np_nota") return enviar(chatId, `Pedido: ${st.cli.codigo} ${st.cli.nombre}\n${st.plat} · ${st.tipo === "renovacion" ? "renovación" : "nueva"}${st.nota ? `\nNota: ${st.nota}` : ""}\n\nEscriba una nota si quiere (ej. 1 pantalla) o toque Enviar.`, kb([[{ text: "📨 Enviar pedido", callback_data: "alz:np:ok" }], [{ text: "Cancelar", callback_data: "alz:m" }]]));
+    if (st.paso === "np_tipo") return enviar(chatId, `${st.cli.codigo} · ${st.plat}\n¿Es perfil nuevo, renovación o cuenta completa?`, kb([[{ text: "Nueva", callback_data: "alz:np:t:n" }, { text: "Renovación", callback_data: "alz:np:t:r" }], [{ text: "🗂️ Cuenta completa", callback_data: "alz:np:t:c" }], [{ text: "Cancelar", callback_data: "alz:m" }]]));
+    if (st.paso === "np_nota") return enviar(chatId, `Pedido: ${st.cli.codigo} ${st.cli.nombre}\n${st.plat} · ${st.tipo === "completa" ? "cuenta completa" : st.tipo === "renovacion" ? "renovación" : "nueva"}${st.nota ? `\nNota: ${st.nota}` : ""}\n\nEscriba una nota si quiere (ej. 1 pantalla) o toque Enviar.`, kb([[{ text: "📨 Enviar pedido", callback_data: "alz:np:ok" }], [{ text: "Cancelar", callback_data: "alz:m" }]]));
   }
 
   // ---------------------------------------------------------------- mensajes de texto
@@ -200,7 +200,7 @@ function crearAlianzaTg({ db, bot, enqueue, getDestinoChatIds, env = process.env
         if (xs.length > 1) { await enviar(chatId, `Hay ${xs.length} coincidencias, elija:`, kb([...xs.slice(0, 8).map((c) => [{ text: `${c.codigo} · ${c.nombre}`.slice(0, 60), callback_data: `alz:np:c:${c.id}` }]), [{ text: "Cancelar", callback_data: "alz:m" }]])); return true; }
         await enviar(chatId, "No encontré ese cliente. Escriba el código (PUB-0001) o agréguelo primero en el portal."); return true;
       }
-      if (st.paso === "np_plat_txt") { Object.assign(st, { paso: "np_tipo", plat: texto.slice(0, 60), at: Date.now() }); await pasoPedido(chatId, actor, st); return true; }
+      if (st.paso === "np_plat_txt") { Object.assign(st, { paso: st.completa ? "np_nota" : "np_tipo", plat: texto.slice(0, 60), at: Date.now(), ...(st.completa ? { tipo: "completa" } : {}) }); await pasoPedido(chatId, actor, st); return true; }
       if (st.paso === "np_nota") { st.nota = texto.slice(0, 300); st.at = Date.now(); await pasoPedido(chatId, actor, st); return true; }
       if (st.paso === "inc") {
         const r = await llamar(actor, { accion: "reportar_incidencia", id: st.id, detalle: texto });
@@ -269,6 +269,7 @@ function crearAlianzaTg({ db, bot, enqueue, getDestinoChatIds, env = process.env
       if (cmd === "ent" || cmd === "est") {
         const r = await llamar(sub, { accion: "listar_pedidos" }); const p = (r.pedidos || []).find((x) => x.id === id);
         if (!p) { await enviar(chatId, "Ese pedido ya no existe."); return true; }
+        if (cmd === "ent" && p.cuentaCompleta) { await enviar(chatId, `🗂️ ${p.codigo} es una cuenta completa: entréguela en Sublichat HQ → Alianzas → Pedidos → Entregar (ahí pone correo, perfiles, precio al mes y fecha de pago para que entre al corte).`); return true; } // R272
         if (cmd === "ent") { estados.set(String(chatId), { paso: "s_ref", id, pedido: p, at: Date.now() }); await enviar(chatId, `✅ Entregar ${p.codigo}\nEscriba la referencia de la cuenta (sin claves), ej. Netflix #12 · perfil 3.`); return true; }
         if (est === "RECHAZADO" || est === "RESUELTO") { estados.set(String(chatId), { paso: "s_motivo", id, estado: est, at: Date.now() }); await enviar(chatId, est === "RECHAZADO" ? "Escriba el motivo del rechazo:" : "¿Qué se hizo para resolverlo?"); return true; }
         const u = await llamar(sub, { accion: "actualizar_pedido", id, estado: est });
@@ -304,11 +305,13 @@ function crearAlianzaTg({ db, bot, enqueue, getDestinoChatIds, env = process.env
       if (!a) { st = { paso: "np_cli", op: `tg-${crypto.randomBytes(8).toString("hex")}`, at: Date.now() }; estados.set(String(chatId), st); await pasoPedido(chatId, actor, st); return true; }
       if (!st || !String(st.paso).startsWith("np_")) { await menuAlianza(chatId, "Ese pedido venció. Empiece de nuevo."); return true; }
       st.at = Date.now();
+      if (a === "yo") { Object.assign(st, { paso: "np_plat", cli: { id: "", codigo: "🗂️", nombre: "Para mí (cuenta completa)" }, completa: true }); await pasoPedido(chatId, actor, st); return true; } // R272
       if (a === "c") { const cl = ((await llamar(actor, { accion: "listar_clientes" })).clientes || []).find((c) => c.id === b); if (!cl) return true; Object.assign(st, { paso: "np_plat", cli: cl }); await pasoPedido(chatId, actor, st); return true; }
-      if (a === "p") { if (b === "x") { st.paso = "np_plat_txt"; await enviar(chatId, "Escriba el servicio:"); return true; } Object.assign(st, { paso: "np_tipo", plat: PLATS[Number(b)] || "Otro" }); await pasoPedido(chatId, actor, st); return true; }
-      if (a === "t") { Object.assign(st, { paso: "np_nota", tipo: b === "r" ? "renovacion" : "nueva" }); await pasoPedido(chatId, actor, st); return true; }
+      if (a === "p") { if (b === "x") { st.paso = "np_plat_txt"; await enviar(chatId, "Escriba el servicio:"); return true; } Object.assign(st, { paso: st.completa ? "np_nota" : "np_tipo", plat: PLATS[Number(b)] || "Otro", ...(st.completa ? { tipo: "completa" } : {}) }); await pasoPedido(chatId, actor, st); return true; }
+      if (a === "t") { Object.assign(st, { paso: "np_nota", tipo: b === "r" ? "renovacion" : b === "c" ? "completa" : "nueva", completa: b === "c" }); await pasoPedido(chatId, actor, st); return true; }
       if (a === "ok" && st.cli && st.plat) {
-        const r = await llamar(actor, { accion: "crear_pedido", clienteId: st.cli.id, plataforma: st.plat, tipo: st.tipo, nota: st.nota || "", operationId: st.op });
+        const cc = st.completa || st.tipo === "completa";
+        const r = await llamar(actor, { accion: "crear_pedido", clienteId: st.cli.id, plataforma: cc ? `${st.plat} (cuenta completa)` : st.plat, tipo: cc ? "nueva" : st.tipo, cuentaCompleta: cc, nota: st.nota || "", operationId: st.op });
         estados.delete(String(chatId));
         await enviar(chatId, r.ok ? `✅ Pedido ${r.codigo} enviado a Sublicuentas. Le avisaremos cuando esté listo.` : `⚠️ ${r.error}`);
         await menuAlianza(chatId); return true;
