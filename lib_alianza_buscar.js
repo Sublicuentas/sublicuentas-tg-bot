@@ -74,4 +74,17 @@ function fichaTexto(c, alz, { esc = (x) => String(x) } = {}) {
     "", "_Cliente de Diana: se edita en Sublichat HQ › Alianzas › Publinexthn._"].join("\n");
 }
 
-module.exports = { buscar, fichaTexto, productoTabla, cargar, _reset: () => { cache = { at: 0, aid: "", docs: [], alz: {} }; } };
+// R283 · Clientes de Diana que están en UNA cuenta del inventario (mismo correo y misma plataforma), para que salgan en
+// «Clientes en esta cuenta» aunque su puesto se haya borrado del inventario. Sin caché: es para reparar.
+const familia = (p) => { const n = norm(p).replace(/[^a-z0-9]/g, ""); return ["netflix", "disney", "hbo", "max", "prime", "paramount", "crunchyroll", "vix", "spotify", "youtube", "universal", "viki", "apple", "canva", "deezer", "oleada", "iptv"].find((f) => n.includes(f)) || n; };
+async function enCuenta(db, correo, plataforma, { aid = "publinexthn" } = {}) {
+  const co = norm(correo), fa = familia(plataforma);
+  if (!co.includes("@")) return [];
+  const cs = await db.collection(COL.CLI).where("allianceId", "==", aid).get();
+  const out = [];
+  cs.docs.forEach((d) => { const c = d.data() || {}; if (c.allianceId !== aid || c.estado === "inactivo") return;
+    (c.servicios || []).forEach((s, idx) => { if (!s || norm(s.correo) !== co || familia(s.plataformaNombre || s.plataforma) !== fa) return;
+      if (s.inventarioId || s.origenCuenta === "sublicuentas" || s.origenEntrega === "sublicuentas") out.push({ clienteDocId: d.id, codigo: c.codigo || "", nombre: c.nombre || "", perfil: s.perfil || "", pin: s.pinPerfil || "", idx, compraId: s.compraId || "", inventarioId: s.inventarioId || "", fid: `alz_${aid}_${d.id}`, marca: MARCAS[aid] || aid }); }); });
+  return out;
+}
+module.exports = { buscar, fichaTexto, productoTabla, cargar, enCuenta, familia, _reset: () => { cache = { at: 0, aid: "", docs: [], alz: {} }; } };
