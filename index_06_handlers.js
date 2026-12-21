@@ -5602,7 +5602,7 @@ No toca Canva, Gemini, ChatGPT ni Duolingo porque son solo correo. Conserva el P
         const ocupados = clientesCorregidosFinal.length;
         const esCompleta = invCanon.esCuentaCompleta({ ...correoData, clientes: clientesCorregidosFinal }); // R198j
         const disponibles = invCanon.disponiblesCuenta({ ...correoData, clientes: clientesCorregidosFinal }, capacidad, ocupados);
-        const estado = esCompleta ? "CUENTA COMPLETA" : ocupados > capacidad ? `SOBRECUPO (+${ocupados - capacidad})` : disponibles === 0 ? "LLENA" : "CON ESPACIO"; // R283 · sobrecupo permitido
+        const estado = esCompleta ? "CUENTA COMPLETA" : disponibles === 0 ? "LLENA" : "CON ESPACIO";
         let txt = "👥 *Clientes en esta cuenta*\n\n";
         txt += `${identIcon(plataforma)} *${escMD(getIdentLabelLocal(plataforma))}:* ${escMD(acceso)}\n📌 *${escMD(String(plataforma).toUpperCase())}*\n\n`;
         if (!clientesCorregidosFinal.length) txt += "_No hay clientes asignados._\n\n";
@@ -5616,7 +5616,7 @@ No toca Canva, Gemini, ChatGPT ni Duolingo porque son solo correo. Conserva el P
         }
         txt += `👤 *Ocupados:* ${ocupados}/${capacidad}\n✅ *Disponibles:* ${disponibles}\n📊 *Estado:* ${escMD(estado)}`;
         if (alzAgregados.length) txt += `\n\n🚀 Se volvió a poner a ${escMD(alzAgregados.map((a) => `${a.codigo} ${a.nombre}`.trim()).join(", "))} (cliente de Diana): su puesto no estaba en el inventario.`; // R283
-
+        if (ocupados > capacidad) txt += `\n\n⚠️ *Hay ${ocupados} personas para ${capacidad} perfiles.* Revise quién ya no debería estar en esta cuenta.`;
         if (quitadasRepetidas.length) txt += `\n\n🧹 Se quitaron ${quitadasRepetidas.length} registro(s) repetido(s) del mismo perfil: ${escMD(quitadasRepetidas.map((q) => q.nombre || "Sin nombre").join(", "))}. Ningún cliente salió de la cuenta.`;
         return upsertPanel(chatId, txt, [
           [{ text: "⬅️ Volver a la cuenta", callback_data: `mail_panel|${normalizarPlataforma(plataforma)}|${encodeURIComponent(acceso)}` }],
