@@ -56,10 +56,16 @@ function filaCuenta(c, cfg = null, lotes = [], tarjeta = null, hoy = "") {
   // R201 · La fecha anotada a mano en «Cómo se paga» manda SOLO si se anotó después de la última compra. Si después se
   // registró un pago, manda la compra: su «cubre hasta» o fecha de pago + frecuencia (antes una fecha vieja tapaba el pago nuevo
   // y salía «vencido» con una compra de ayer).
-  const desdeCompra = ult ? ult.vigenciaHasta || sumarDias(ult.fecha, dias) : "";
+  // R281 · «Por activación / puntual» (link de HBO, Disney…): NO se paga cada mes; se vuelve a pagar cuando vence la activación.
+  // Antes el próximo pago quedaba = la fecha de la compra y salía «vencido» al día siguiente. Ahora el próximo pago es: el «cubre hasta»
+  // de la compra, la fecha que tenga la cuenta en Control Maestro (vence / renovación) o la anotada a mano; sin ninguna → sin fecha, nunca vencido.
+  const puntual = frecuencia === "puntual" && !(ult && Number(ult.duracionDias) > 0);
+  const ymd = (v) => { const t = String(v || "").trim(); if (/^\d{4}-\d{2}-\d{2}/.test(t)) return t.slice(0, 10); const m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(t); return m ? `${m[3]}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}` : ""; };
+  const deInventario = puntual ? ymd(c.fechaVencimiento || c.vence || c.vencimiento || c.fechaRenovacion || c.proximaRenovacion || c.fechaPago || "") : "";
+  const desdeCompra = ult ? ult.vigenciaHasta || (puntual ? "" : sumarDias(ult.fecha, dias)) : "";
   const manual = (cfg && cfg.proximoPago) || "";
   const manualVigente = !!manual && (!ult || (cfg.proximoPagoAt ? String(cfg.proximoPagoAt) > String(ult.createdAt || "") : manual > String(ult.fecha || "")));
-  const proximo = manualVigente ? manual : desdeCompra || manual;
+  const proximo = manualVigente ? manual : desdeCompra || deInventario || (puntual && ult && manual && manual <= String(ult.fecha || "") ? "" : manual);
   const en7 = sumarDias(hoy, 7);
   const conCosto = !!ult; // solo una compra real cuenta como costo; la configuración sola no es costo
   return {
@@ -69,7 +75,7 @@ function filaCuenta(c, cfg = null, lotes = [], tarjeta = null, hoy = "") {
     tarjeta: tarjeta ? { id: tarjeta.id, banco: tarjeta.banco, titular: tarjeta.titular, ultimos4: tarjeta.ultimos4 } : null,
     costo: conCosto ? { fecha: ult.fecha, moneda: ult.moneda, montoMoneda: ult.costoTotalMoneda, costoHnl: ult.costoTotalHnl, tasa: ult.tasa, duracionDias: Number(ult.duracionDias) || 0, loteId: ult.id || ult.compraId } : null,
     estadoCosto: conCosto ? "con_costo" : "pendiente", compras: lotes.length, ultimaCompra: ult ? ult.fecha : "", proximoPago: proximo,
-    pronto: !!(proximo && hoy && proximo <= en7), vencido: !!(proximo && hoy && proximo < hoy),
+    pronto: !!(proximo && hoy && proximo <= en7), vencido: !!(proximo && hoy && proximo < hoy), porActivacion: puntual, sinFecha: puntual && !proximo,
     ...(plat === "primevideo" ? primeConSaldo(giftcardsDe(cfg, hoy), hoy) : {}), // R200i · gift cards SAR de Prime Video
   };
 }
