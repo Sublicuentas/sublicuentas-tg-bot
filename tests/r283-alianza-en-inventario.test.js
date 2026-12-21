@@ -11,7 +11,7 @@ test("enCuenta: encuentra a Estrella en la Paramount de Sublicuentas (mismo corr
   const xs = await AB.enCuenta(db, "ufcbox2026@capuchino.lat", "paramount");
   assert.equal(xs.length, 1); assert.equal(xs[0].nombre, "Estrella Lanza"); assert.equal(xs[0].fid, "alz_publinexthn_c64"); assert.equal(xs[0].perfil, "Estrella");
 });
-test("el panel del bot la vuelve a poner y avisa si hay más personas que perfiles", () => {
+test("el panel del bot la vuelve a poner y muestra el sobrecupo (6/5) como algo normal", () => {
   const s = fs.readFileSync(path.join(__dirname, "..", "index_06_handlers.js"), "utf8");
-  assert.match(s, /AB\.enCuenta\(db, acceso, plataforma\)/); assert.match(s, /Se volvió a poner a/); assert.match(s, /personas para \$\{capacidad\} perfiles/);
+  assert.match(s, /AB\.enCuenta\(db, acceso, plataforma\)/); assert.match(s, /Se volvió a poner a/); assert.match(s, /SOBRECUPO \(\+\$\{ocupados - capacidad\}\)/); assert.doesNotMatch(s, /Revise quién ya no debería estar/);
 });
