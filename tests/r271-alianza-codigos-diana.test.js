@@ -87,17 +87,21 @@ test("R271 · cuenta de Sublicuentas: código sí; enlace de clave y bandeja no"
   await T.tryMensaje(msg(DIANA, "/link nuestra@prueba.test"));
   await T.tryMensaje(msg(DIANA, "/inbox nuestra@prueba.test"));
   assert.equal(llamadas.length, n + 1);
-  assert.match(ultimo(DIANA).texto, /solo puede ver código/);
+  assert.match(ultimo(DIANA).texto, /solo puede pedir código/);
 });
 
-test("R271 · correo que no es de ella (ni de otra alianza) → bloqueado", async () => {
+test("R287 · acceso general: cualquier correo da código/Hogar/Prime; enlace de clave y bandeja no; correo mal escrito se rechaza", async () => {
   const n = llamadas.length;
-  await T.tryMensaje(msg(DIANA, "/code ajena@prueba.test"));
-  await T.tryMensaje(msg(DIANA, "/code cualquiera@gmail.com"));
+  await T.tryMensaje(msg(DIANA, "/code nueva.recien@gmail.com"));
+  assert.deepEqual(llamadas.at(-1), ["cmdCode", "nueva.recien@gmail.com"]);
+  await T.tryMensaje(msg(DIANA, "/hogar otra.cuenta@prueba.test"));
+  assert.deepEqual(llamadas.at(-1), ["cmdHogar", "otra.cuenta@prueba.test"]);
+  await T.tryMensaje(msg(DIANA, "/link nueva.recien@gmail.com"));
+  await T.tryMensaje(msg(DIANA, "/inbox nueva.recien@gmail.com"));
+  assert.equal(llamadas.length, n + 2, "link e inbox no se dan en cuentas que no son suyas");
   await T.tryCallback(cb(DIANA, "alz:cod"));
-  await T.tryMensaje(msg(DIANA, "otra@prueba.test"));
-  assert.equal(llamadas.length, n);
-  assert.match(ultimo(DIANA).texto, /no es de sus cuentas/);
+  await T.tryMensaje(msg(DIANA, "mal-escrito"));
+  assert.match(ultimo(DIANA).texto, /mal escrito/);
 });
 
 test("R271 · sin vínculo no hay códigos por la alianza", async () => {
