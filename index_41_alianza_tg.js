@@ -31,7 +31,7 @@ function crearAlianzaTg({ db, bot, enqueue, getDestinoChatIds, env = process.env
   // pero SOLO de las cuentas que están en sus fichas o en sus cuentas completas.
   //  · Cuentas suyas: código, Hogar, Prime, enlace de cambio de clave y bandeja.
   //  · Cuentas del Inventario de Sublicuentas que usan sus clientes: solo código, Hogar y Prime (nunca cambio de clave ni bandeja).
-  //  · Cualquier otro correo: «no es de sus cuentas». Cada consulta queda en la bitácora de la alianza (correo enmascarado).
+  //  · R287: cualquier otro correo también (acceso general): código, Hogar y Prime. Cada consulta queda en la bitácora de la alianza (correo enmascarado).
   const IMAP = () => imap || require("./index_07_imap");
   const COD = { code: ["cmdCode", "🔑 Código de inicio"], hogar: ["cmdHogar", "🏠 Hogar Netflix"], prime: ["cmdPrime", "📦 Prime"], link: ["cmdLink", "🔐 Enlace de clave"], inbox: ["cmdInbox", "📨 Bandeja"] };
   const SOLO_SUYAS = new Set(["link", "inbox"]);
@@ -42,13 +42,14 @@ function crearAlianzaTg({ db, bot, enqueue, getDestinoChatIds, env = process.env
     let propia = ctas.docs.some((d) => { const x = d.data() || {}; return x.estado === "activa" && String(x.correo || "").toLowerCase() === c; }), nuestra = false, plataforma = "";
     cs.docs.forEach((d) => { const x = d.data() || {}; if (x.allianceId !== aid || x.estado === "inactivo") return;
       (x.servicios || []).forEach((sv) => { if (String(sv.correo || "").trim().toLowerCase() !== c) return; plataforma = plataforma || sv.plataformaNombre || sv.plataforma || ""; if (sv.inventarioId || sv.origenEntrega === "sublicuentas") nuestra = true; else propia = true; }); });
-    if (!propia && !nuestra) return null;
-    return { correo: c, propia, plataforma, tipos: Object.keys(COD).filter((t) => propia || !SOLO_SUYAS.has(t)) };
+    // R287 · acceso general: cualquier correo puede pedir código, Hogar y Prime (aunque la cuenta se la acaben de dar y aún no esté en su ficha).
+    // El enlace de cambio de clave y la bandeja siguen solo para cuentas suyas.
+    return { correo: c, propia, plataforma, general: !propia && !nuestra, tipos: Object.keys(COD).filter((t) => propia || !SOLO_SUYAS.has(t)) };
   }
   async function pedirCodigo(chatId, actor, correo, tipo) {
     const cta = await cuentaDiana(actor.allianceId, correo);
-    if (!cta) return enviar(chatId, "⛔ Ese correo no es de sus cuentas. Solo puede ver códigos de las cuentas de sus clientes.", kb([[{ text: "🔑 Otro correo", callback_data: "alz:cod" }, { text: "⬅️ Menú", callback_data: "alz:m" }]]));
-    if (!cta.tipos.includes(tipo)) return enviar(chatId, "⛔ Esa cuenta es de Sublicuentas: ahí solo puede ver código de inicio, Hogar y Prime.");
+    if (!cta) return enviar(chatId, "⛔ Ese correo está mal escrito. Escríbalo completo (ej. cuenta@gmail.com).", kb([[{ text: "🔑 Otro correo", callback_data: "alz:cod" }, { text: "⬅️ Menú", callback_data: "alz:m" }]]));
+    if (!cta.tipos.includes(tipo)) return enviar(chatId, "⛔ En esa cuenta solo puede pedir código de inicio, Hogar y Prime (el enlace de clave y la bandeja son solo para sus cuentas).");
     try { await db.collection("alianza_auditoria").add({ allianceId: actor.allianceId, actorTipo: "alianza", actorUsuario: actor.usuario, accion: "codigo_tg", objetivo: enmascararC(cta.correo), tipo, at: reloj().toISOString() }); } catch (_) {}
     await IMAP()[COD[tipo][0]](chatId, cta.correo);
     return enviar(chatId, "¿Algo más con esta cuenta?", kb([...opcionesCodigo(cta), [{ text: "🔑 Otro correo", callback_data: "alz:cod" }, { text: "⬅️ Menú", callback_data: "alz:m" }]]));
@@ -186,9 +187,9 @@ function crearAlianzaTg({ db, bot, enqueue, getDestinoChatIds, env = process.env
       if (mc) { estados.set(String(chatId), { paso: "cod_ok", correo: mc[2].toLowerCase(), at: Date.now() }); await pedirCodigo(chatId, actor, mc[2], mc[1].toLowerCase()); return true; }
       if (vivo && st.paso === "cod") {
         const cta = await cuentaDiana(actor.allianceId, texto);
-        if (!cta) { await enviar(chatId, "⛔ Ese correo no es de sus cuentas (o está mal escrito). Escriba el correo de la cuenta de su cliente:", kb([[{ text: "⬅️ Menú", callback_data: "alz:m" }]])); return true; }
+        if (!cta) { await enviar(chatId, "⛔ Ese correo está mal escrito. Escríbalo completo (ej. cuenta@gmail.com):", kb([[{ text: "⬅️ Menú", callback_data: "alz:m" }]])); return true; }
         Object.assign(st, { paso: "cod_ok", correo: cta.correo, at: Date.now() });
-        await enviar(chatId, `🔑 ${cta.correo}${cta.plataforma ? ` · ${cta.plataforma}` : ""}${cta.propia ? "" : "\n(cuenta de Sublicuentas: solo código, Hogar y Prime)"}\n¿Qué necesita?`, kb([...opcionesCodigo(cta), [{ text: "⬅️ Menú", callback_data: "alz:m" }]])); return true;
+        await enviar(chatId, `🔑 ${cta.correo}${cta.plataforma ? ` · ${cta.plataforma}` : ""}${cta.propia ? "" : "\n(solo código, Hogar y Prime)"}\n¿Qué necesita?`, kb([...opcionesCodigo(cta), [{ text: "⬅️ Menú", callback_data: "alz:m" }]])); return true;
       }
       if (/^\/(start|menu|alianza|cancelar)\b/i.test(texto) || !vivo) { estados.delete(String(chatId)); await menuAlianza(chatId); return true; }
       if (st.paso === "buscar") { await cartera(chatId, actor, texto); return true; }
